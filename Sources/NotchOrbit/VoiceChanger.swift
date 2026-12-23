@@ -437,9 +437,16 @@ final class Locked<Value> {
 /// microphone that never delivers) from restarting forever: at most `limit` restarts
 /// in any `window` seconds.
 struct RestartLimiter {
-    var limit = 5
-    var window: TimeInterval = 20
+    var limit: Int
+    var window: TimeInterval
     private var times: [TimeInterval] = []
+
+    /// Written out because of `times`: before Swift 6.4 a private stored property makes
+    /// the synthesised memberwise initialiser private, and the tests need this one.
+    init(limit: Int = 5, window: TimeInterval = 20) {
+        self.limit = limit
+        self.window = window
+    }
 
     /// Records a restart at `now` and says whether it may go ahead.
     mutating func allow(now: TimeInterval) -> Bool {
