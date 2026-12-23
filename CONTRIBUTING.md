@@ -25,8 +25,9 @@ Do not attach screenshots or recordings that show other people's faces.
 
 ## Pull requests
 
-- Keep a pull request to one change, and describe how you tested it. There is no unit
-  test target; say what you ran and what you saw (which Mac, which display setup).
+- Keep a pull request to one change, and describe how you tested it. New logic comes
+  with tests in `Tests/NotchOrbitTests` (`swift test`; CI runs them). For what a test
+  can't show, say what you ran and what you saw (which Mac, which display setup).
 - The project has no third-party dependencies. Please keep it that way unless there is
   a strong reason; discuss it in an issue first.
 - Follow the style of the surrounding code: AppKit views drawn by hand, a doc comment

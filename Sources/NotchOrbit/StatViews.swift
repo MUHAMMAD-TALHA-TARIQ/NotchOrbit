@@ -100,3 +100,15 @@ final class StatGaugeView: CircleBadgeView {
         }
     }
 }
+
+/// A view that draws itself and keeps the drawing until asked to redraw
+/// (`.onSetNeedsDisplay`). Its size changes when the panel is maximized or restored,
+/// and nothing redraws it then: the old drawing is stretched over the new size while
+/// clicks are tested against the new layout, so buttons are not where they appear.
+class PanelCanvasView: NSView {
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = newSize != frame.size
+        super.setFrameSize(newSize)
+        if changed { needsDisplay = true }
+    }
+}

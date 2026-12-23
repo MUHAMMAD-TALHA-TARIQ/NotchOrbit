@@ -1,7 +1,10 @@
+import Accelerate
+import AppKit
 import AudioToolbox
 import AVFoundation
 import Combine
 import CoreAudio
+import QuartzCore
 import os
 
 // MARK: - Audio devices
@@ -27,6 +30,37 @@ enum AudioDevices {
         guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id) == noErr,
               id != 0 else { return nil }
         return id
+    }
+
+    /// How the device is connected (`kAudioDeviceTransportType…`).
+    static func transport(of id: AudioDeviceID) -> UInt32 {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value)
+        return value
+    }
+
+    /// How good a guess a microphone is when neither the chosen one nor the system's is
+    /// usable (lower is better). The built-in microphone always works. An iPhone used
+    /// as a Continuity microphone is listed even when it delivers nothing, so it comes
+    /// last among real ones; software devices are never a voice.
+    static func fallbackRank(transport: UInt32) -> Int {
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn: return 0
+        case kAudioDeviceTransportTypeContinuityCaptureWired, kAudioDeviceTransportTypeContinuityCaptureWireless: return 2
+        case kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate: return 3
+        default: return 1
+        }
+    }
+
+    /// The best guess among `candidates`, keeping their order between equals.
+    static func fallbackMicrophone(_ candidates: [AudioDeviceInfo], transport: (AudioDeviceInfo) -> UInt32) -> AudioDeviceInfo? {
+        candidates.enumerated().min { a, b in
+            let (ra, rb) = (fallbackRank(transport: transport(a.element)), fallbackRank(transport: transport(b.element)))
+            return ra != rb ? ra < rb : a.offset < b.offset
+        }?.element
     }
 
     static func name(of id: AudioDeviceID) -> String? { string(id, kAudioObjectPropertyName) }
@@ -68,7 +102,7 @@ enum AudioDevices {
     static let loopbackMarkers = ["BlackHole", "Loopback", "VB-Cable", "Soundflower"]
 
     static func isLoopback(_ device: AudioDeviceInfo) -> Bool {
-        device.uid == virtualMicrophoneUID
+        device.uid == virtualMicrophoneUID || device.uid == driverMicrophoneUID
             || loopbackMarkers.contains { device.name.localizedCaseInsensitiveContains($0) }
     }
 
@@ -77,16 +111,60 @@ enum AudioDevices {
     /// every microphone picker instead of "BlackHole 2ch". Public aggregates persist in
     /// coreaudiod even if the creating process dies, so look for an existing one first.
     static let virtualMicrophoneUID = "com.talha.NotchOrbit.microphone"
-    static let virtualMicrophoneName = "NotchOrbit Microphone"
+    static let virtualMicrophoneName = "Notch Orbit Mic"
+
+    /// NotchOrbit's own loopback driver (Driver/build-driver.sh), when it is installed.
+    /// It has two devices that share one buffer: a microphone other apps see, called
+    /// "Notch Orbit Mic", and a hidden output-only "feed" that NotchOrbit plays the voice
+    /// into. With it there is one entry in other apps' pickers, it stays there whether
+    /// NotchOrbit runs or not, and no aggregate device or separate loopback is needed.
+    static let driverMicrophoneUID = "NotchOrbitMic_UID"
+    static let driverFeedUID = "NotchOrbitMic_2_UID"
+
+    static func driverMicrophone() -> AudioDeviceInfo? {
+        inputs().first { $0.uid == driverMicrophoneUID }
+    }
+
+    /// The device with this UID, including hidden ones, which the device list leaves out.
+    static func device(forUID uid: String) -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var reference = uid as CFString
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafeMutablePointer(to: &reference) { qualifier in
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                       UInt32(MemoryLayout<CFString>.size), qualifier, &size, &id)
+        }
+        return status == noErr && id != 0 ? id : nil
+    }
+
+    /// The output device the voice is played into for this UID: one from the device
+    /// list, or the driver's hidden feed.
+    static func outputDevice(forUID uid: String, in outputs: [AudioDeviceInfo]) -> AudioDeviceID? {
+        outputs.first { $0.uid == uid }?.id ?? (uid == driverFeedUID ? device(forUID: uid) : nil)
+    }
+
+    /// What Settings shows as the virtual audio device: the driver's microphone if it is
+    /// installed, else a loopback device such as BlackHole.
+    static func virtualDevice() -> AudioDeviceInfo? { driverMicrophone() ?? loopbackDevice() }
+
+    /// Whether a published device found in coreaudiod can be used as it is. One left
+    /// behind by an earlier version (or a crash) under another name is replaced, so
+    /// other apps never list the old name.
+    static func isCurrentVirtualMicrophone(name: String) -> Bool { name == virtualMicrophoneName }
 
     static func virtualMicrophone() -> AudioDeviceInfo? {
         inputs().first { $0.uid == virtualMicrophoneUID }
     }
 
-    /// Publishes the "NotchOrbit Microphone" device around `loopback` (or returns the
+    /// Publishes the "Notch Orbit Mic" device around `loopback` (or returns the
     /// one already published).
     static func publishVirtualMicrophone(wrapping loopback: AudioDeviceInfo) -> AudioDeviceInfo? {
-        if let existing = virtualMicrophone() { return existing }
+        if let existing = virtualMicrophone() {
+            if isCurrentVirtualMicrophone(name: existing.name) { return existing }
+            AudioHardwareDestroyAggregateDevice(existing.id)
+        }
         let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: virtualMicrophoneName,
             kAudioAggregateDeviceUIDKey: virtualMicrophoneUID,
@@ -111,8 +189,10 @@ enum AudioDevices {
 
     /// Removes the published device so it doesn't linger (silent) in other apps' pickers.
     static func unpublishVirtualMicrophone() {
-        guard let device = virtualMicrophone() else { return }
-        let status = AudioHardwareDestroyAggregateDevice(device.id)
+        // Looked up by UID as well: once its loopback driver is gone the aggregate has no
+        // input left, so it is no longer in the list of inputs, but apps still show it.
+        guard let id = virtualMicrophone()?.id ?? device(forUID: virtualMicrophoneUID) else { return }
+        let status = AudioHardwareDestroyAggregateDevice(id)
         if status != noErr { debugLog("[debug] virtual microphone: couldn't remove device, status", status) }
     }
 
@@ -129,10 +209,10 @@ enum AudioDevices {
     /// microphone with an arbitrary output the two are wrapped in an aggregate (the
     /// same thing CoreAudio does for the default pair). Destroy it with
     /// `AudioHardwareDestroyAggregateDevice` when done.
-    static func makeAggregate(inputUID: String, outputUID: String) -> AudioDeviceID? {
+    static func makeAggregate(inputUID: String, outputUID: String, tag: String = "voice") -> AudioDeviceID? {
         let description: [String: Any] = [
             kAudioAggregateDeviceNameKey: "NotchOrbit Voice",
-            kAudioAggregateDeviceUIDKey: "com.talha.NotchOrbit.voice.\(ProcessInfo.processInfo.processIdentifier)",
+            kAudioAggregateDeviceUIDKey: "com.talha.NotchOrbit.\(tag).\(ProcessInfo.processInfo.processIdentifier)",
             kAudioAggregateDeviceIsPrivateKey: 1,
             kAudioAggregateDeviceIsStackedKey: 0,
             kAudioAggregateDeviceMainSubDeviceKey: outputUID,
@@ -164,7 +244,7 @@ enum AudioDevices {
                   let uid = string(id, kAudioDevicePropertyDeviceUID),
                   let name = string(id, kAudioObjectPropertyName),
                   // CoreAudio's own default-pair aggregates aren't meant to be picked,
-                  // and the published NotchOrbit Microphone is only ever an input.
+                  // and the published Notch Orbit Mic is only ever an input.
                   !name.hasPrefix("CADefaultDeviceAggregate"),
                   scope == kAudioObjectPropertyScopeInput || uid != virtualMicrophoneUID else { return nil }
             return AudioDeviceInfo(id: id, uid: uid, name: name)
@@ -240,6 +320,22 @@ extension VoiceEffect {
                                      reverbPreset: .largeHall, reverbMix: 25)
         case .underwater:
             return VoiceEffectParams(pitch: -150, reverbPreset: .largeRoom2, reverbMix: 35, lowPass: 450)
+        case .telephone:
+            // The band a phone line carries, nothing else.
+            return VoiceEffectParams(highPass: 300, lowPass: 3400)
+        case .megaphone:
+            return VoiceEffectParams(distortionPreset: .drumsLoFi, distortionMix: 30,
+                                     delayTime: 0.11, delayFeedback: 10, delayLowPass: 3500, delayMix: 18,
+                                     highPass: 450, lowPass: 3800)
+        case .stadium:
+            return VoiceEffectParams(delayTime: 0.18, delayFeedback: 35, delayLowPass: 6000, delayMix: 30,
+                                     reverbPreset: .largeHall2, reverbMix: 45)
+        case .ghost:
+            return VoiceEffectParams(pitch: -300, delayTime: 0.25, delayFeedback: 55, delayLowPass: 5000, delayMix: 35,
+                                     reverbPreset: .cathedral, reverbMix: 50, highPass: 200)
+        case .villain:
+            return VoiceEffectParams(pitch: -350, distortionPreset: .multiDistortedCubed, distortionMix: 12,
+                                     reverbPreset: .largeChamber, reverbMix: 30)
         }
     }
 }
@@ -248,32 +344,51 @@ extension VoiceEffect {
 
 /// Single-channel FIFO between the input sink and the output source. Both sides run
 /// on realtime audio threads; the critical sections are a short memcpy each.
+///
+/// The two sides run on different clocks, so when the microphone runs slightly fast
+/// the FIFO slowly fills. Left alone it would fill to capacity and stay there, and the
+/// voice would then always be that much late. Instead, once more than `highWater`
+/// frames are waiting, the oldest are dropped until `target` are left.
 final class VoiceRingBuffer {
     private let capacity: Int
+    private let highWater: Int
+    private let target: Int
     private let data: UnsafeMutablePointer<Float>
     private var readIndex = 0
     private var writeIndex = 0
     private var count = 0
     private var lock = os_unfair_lock()
 
-    init(capacity: Int) {
+    init(capacity: Int, highWater: Int? = nil, target: Int? = nil) {
         self.capacity = capacity
+        self.highWater = min(capacity, highWater ?? capacity)
+        self.target = min(self.highWater, target ?? capacity)
         data = .allocate(capacity: capacity)
         data.initialize(repeating: 0, count: capacity)
     }
 
     deinit { data.deallocate() }
 
-    /// Appends `n` frames; when the FIFO is full the oldest frames are dropped so the
-    /// latency stays bounded if the input clock runs ahead of the output clock.
+    /// Frames waiting to be read.
+    var available: Int {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return count
+    }
+
+    /// Appends `n` frames; the oldest frames are dropped when the backlog passes the
+    /// high-water mark (down to the target) or the FIFO is full, so the latency stays
+    /// bounded if the input clock runs ahead of the output clock.
     func write(_ source: UnsafePointer<Float>, count n: Int) {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         var n = n
         var src = source
         if n > capacity { src += n - capacity; n = capacity }
-        if count + n > capacity {
-            let drop = count + n - capacity
+        var drop = 0
+        if count + n > highWater { drop = count - min(count, max(0, target - n)) }
+        drop = max(drop, count + n - capacity)
+        if drop > 0 {
             readIndex = (readIndex + drop) % capacity
             count -= drop
         }
@@ -298,6 +413,102 @@ final class VoiceRingBuffer {
     }
 }
 
+/// A value read and written from more than one thread.
+final class Locked<Value> {
+    private var value: Value
+    private let lock = NSLock()
+
+    init(_ value: Value) { self.value = value }
+
+    func get() -> Value {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    @discardableResult
+    func update(_ change: (inout Value) -> Void) -> Value {
+        lock.lock(); defer { lock.unlock() }
+        change(&value)
+        return value
+    }
+}
+
+/// Stops a chain that keeps restarting (a device that flips back and forth, a
+/// microphone that never delivers) from restarting forever: at most `limit` restarts
+/// in any `window` seconds.
+struct RestartLimiter {
+    var limit = 5
+    var window: TimeInterval = 20
+    private var times: [TimeInterval] = []
+
+    /// Records a restart at `now` and says whether it may go ahead.
+    mutating func allow(now: TimeInterval) -> Bool {
+        times.removeAll { now - $0 > window }
+        guard times.count < limit else { return false }
+        times.append(now)
+        return true
+    }
+
+    mutating func reset() { times = [] }
+}
+
+/// Watches the audio callbacks of a running chain. Fed the callback counters every
+/// couple of seconds, it says what has stalled: a playback engine that stopped pulling
+/// is started again in place; a microphone that stopped delivering for two checks in a
+/// row, or a playback engine that is still stalled after being started again, needs the
+/// chain rebuilt.
+struct VoiceHealth {
+    enum Verdict: Equatable { case healthy, resumePlayback, restartCapture, restartPlayback }
+
+    private var lastSink: Int
+    private var lastSource: Int
+    private var quietChecks = 0
+    private var stalledChecks = 0
+
+    init(sink: Int, source: Int) {
+        lastSink = sink
+        lastSource = source
+    }
+
+    mutating func check(sink: Int, source: Int) -> Verdict {
+        defer { lastSink = sink; lastSource = source }
+        quietChecks = sink == lastSink ? quietChecks + 1 : 0
+        stalledChecks = source == lastSource ? stalledChecks + 1 : 0
+        if quietChecks >= 2 {
+            quietChecks = 0
+            stalledChecks = 0
+            return .restartCapture
+        }
+        // Starting a stopped engine again is tried first. An engine that says it is
+        // running but still isn't pulling audio is not helped by that, so the second
+        // stalled check in a row rebuilds the chain.
+        if stalledChecks >= 2 {
+            stalledChecks = 0
+            return .restartPlayback
+        }
+        return stalledChecks == 1 ? .resumePlayback : .healthy
+    }
+}
+
+/// What happens after the chain fails. While "Use as Mic" is on, a call is reading the
+/// changed voice, so a failure must not be final: the chain is started again after a
+/// growing delay (and straight away when the audio devices change), for as long as the
+/// feature stays on. Without it the failure is shown and the Mic tab is where it is retried.
+struct VoiceRecovery {
+    static let delays: [TimeInterval] = [2, 4, 8, 15, 30]
+    private(set) var attempts = 0
+
+    static func applies(useAsMicrophone: Bool) -> Bool { useAsMicrophone }
+
+    /// The wait before the next retry: 2, 4, 8, 15, then 30 seconds every time.
+    mutating func nextDelay() -> TimeInterval {
+        defer { attempts += 1 }
+        return Self.delays[min(attempts, Self.delays.count - 1)]
+    }
+
+    mutating func reset() { attempts = 0 }
+}
+
 /// Microphone → effects → output. Runs while the panel's Mic tab is open (and, if
 /// "stay on" is set, keeps going with playthrough after the panel closes, or always
 /// while "use as microphone" is on). The processed voice feeds a level meter and can
@@ -316,6 +527,16 @@ final class VoiceRingBuffer {
 /// 100 ms of latency, and the voice-processing unit only works on the default devices
 /// while the effect output has to go somewhere else. The reverb on macOS only renders
 /// stereo, so the chain is mono up to the reverb and stereo after it.
+///
+/// Threads. Building, starting and stopping the engines, and every CoreAudio device
+/// query, block for anything from tens of milliseconds to seconds (a Bluetooth headset
+/// changing profile), so none of it runs on the main thread: it all happens on
+/// `audioQueue`, which owns the engines. The main thread owns what the UI sees (the
+/// published state, `settings`, recording) and hands the queue a `generation` number
+/// with each start; results from a start that has been superseded are dropped. A start
+/// that never comes back is reported as a failure after `startTimeout` instead of
+/// leaving the tab on "starting", a running chain is checked every two seconds for
+/// stalled callbacks, and restarts are rate-limited so a flapping device can't loop.
 final class VoiceChanger: ObservableObject {
     private static var instance: VoiceChanger?
 
@@ -345,10 +566,18 @@ final class VoiceChanger: ObservableObject {
     private(set) var recordingStartedAt: Date?
     /// Name of the microphone currently in use (once running).
     @Published private(set) var inputName: String?
+    /// The sound, song or video being played into the voice, if any.
+    @Published private(set) var nowPlaying: URL?
+    /// Why the ticked apps' sound can't be heard (no Screen Recording access…), if it can't.
+    @Published private(set) var appSoundProblem: String?
+    /// Why a file couldn't be played; called on the main thread.
+    var onMediaError: ((String) -> Void)?
     /// True while the capture engine runs with Apple's echo cancellation.
     @Published private(set) var echoCancellationActive = false
     /// Levels of the processed voice (RMS and peak, linear 0…1), on the main thread, ~10×/s.
-    var onLevel: ((Float, Float) -> Void)?
+    var onLevel: ((Float, Float) -> Void)? {
+        didSet { meteringWanted = onLevel != nil }
+    }
 
     var settings = MicSettings() {
         didSet {
@@ -357,11 +586,7 @@ final class VoiceChanger: ObservableObject {
             let rebuild = settings.inputDeviceUID != oldValue.inputDeviceUID
                 || settings.outputDeviceUID != oldValue.outputDeviceUID
                 || settings.echoCancellation != oldValue.echoCancellation
-            if rebuild, capture != nil {
-                teardown()
-                wantsRunning = false
-                startIfNeeded()
-            }
+            if rebuild, wantsRunning { relaunch() }
             reconcile()
         }
     }
@@ -411,36 +636,106 @@ final class VoiceChanger: ObservableObject {
         let reverb = AVAudioUnitReverb()
         /// Post-effects stereo mix; tapped for metering and recording.
         let wet = AVAudioMixerNode()
+        /// Plays sounds, music and video sound tracks into `wet`, after the voice effects.
+        let player = AVAudioPlayerNode()
+        /// Mute, noise gate and boost, run on the samples as the source hands them over.
+        let dynamics: VoiceDynamics
         let stereo: AVAudioFormat
         /// Private aggregate created for an output-only device (the I/O unit wants both sides).
         let aggregate: AudioDeviceID?
     }
 
-    private var capture: Capture?
-    private var playback: Playback?
+    private typealias Route = (input: String, output: String?, defaultOutput: String?, pinnedCapture: Bool)
+
+    // ---- Main thread ----
     private var armed = false
     private var wantsRunning = false
-    private let fileLock = NSLock()
-    private var file: AVAudioFile?
-    private var fileURL: URL?
-    private var loggedFirstBuffer = false
     private var storeSubscription: AnyCancellable?
     private var deviceListener: (() -> Void)?
     private var restartWork: DispatchWorkItem?
+    private var restarts = RestartLimiter()
+    private var recovery = VoiceRecovery()
+    private var recoveryWork: DispatchWorkItem?
+    private var healthyChecks = 0
+    /// Counts plays and stops, so a file that finishes loading (or playing) after
+    /// another was chosen doesn't change what the list shows.
+    private var mediaToken = 0
+    private var healthTimer: Timer?
+    /// Sample rate of the running chain, for recordings.
+    private var runningSampleRate: Double?
+    private var loggedFirstBuffer = false
+
+    // ---- Shared ----
+    /// Counts starts and stops. A result from the audio queue is only applied while the
+    /// generation it was started with is still the current one.
+    private let generation = Locked(0)
+    private let fileLock = NSLock()
+    private var file: AVAudioFile?
+    private var fileURL: URL?
+    /// Callbacks seen on the audio threads (plain counters: a lost increment is harmless).
+    private var sinkCalls = 0
+    private var sourceCalls = 0
+    private var tapCalls = 0
+    /// Whether anything is showing the level meter. Read on the tap thread, so the
+    /// levels are only worked out and sent to the main thread while the Mic tab is open.
+    private var meteringWanted = false
+
+    // ---- Audio queue ----
+    /// Owns the engines. Everything that touches them or asks CoreAudio about devices runs here.
+    private let audioQueue = DispatchQueue(label: "NotchOrbit.voice", qos: .userInitiated)
+    private var capture: Capture?
+    private var playback: Playback?
     /// AVAudioEngine stops itself when its device's configuration changes (sample rate,
     /// channel layout, Bluetooth re-negotiation…); these observers restart the chain.
     private var engineObservers: [NSObjectProtocol] = []
     /// The routing the running chain was built for: real mic UID, chosen output UID and
     /// the default output UID (which the plain capture engine pairs the mic with).
-    private var activeRoute: (input: String, output: String?, defaultOutput: String?, pinnedCapture: Bool)?
-    /// Debug counters (NOTCHORBIT_DEBUG): callbacks seen on the audio threads.
-    private var sinkCalls = 0
-    private var sourceCalls = 0
-    private var tapCalls = 0
+    private var activeRoute: Route?
+    /// Sound from the apps ticked under Settings › Microphone. It has its own ring
+    /// buffer, which the chain's source adds to the microphone's before the effects.
+    private var appRing: VoiceRingBuffer?
+    private var appCapture: SystemAudioCapture?
+    /// The apps the running capture was started for (nil: not started).
+    private var capturedApps: [String]?
+    /// The settings last pushed into the chain, for restarting the app capture.
+    private var appliedSettings = MicSettings()
+    /// Scratch space for adding the apps' sound in the source; lives as long as the chain.
+    private var appScratch: UnsafeMutablePointer<Float>? {
+        didSet { oldValue?.deallocate() }
+    }
+    private var appObservers: [NSObjectProtocol] = []
+    /// While the voice goes into a call it is played into a device nobody can hear. The
+    /// monitor is a second, small engine on the system's output that plays a copy, so
+    /// Play Through still means "let me hear it".
+    private struct Monitor {
+        let engine: AVAudioEngine
+        /// Set when the copy comes from the meter's tap (the fallback); nil when the
+        /// engine reads the call's microphone itself.
+        let ring: VoiceRingBuffer?
+        /// The private device pairing the call's microphone with the speakers.
+        let aggregate: AudioDeviceID?
+        /// The output it was built for, to notice when the system's output moves.
+        let outputUID: String?
+    }
+    private var monitor: Monitor?
+    private var monitorObserver: NSObjectProtocol?
+    /// The monitor's buffer as the tap thread sees it; guarded by `fileLock`.
+    private var monitorRing: VoiceRingBuffer?
+    /// Tap thread only.
+    private var monitorMix: [Float] = []
+    /// The file the player is reading. Kept so a video's exported sound track lives as
+    /// long as it is playing.
+    private var mediaSource: MediaSource?
+    private let mediaQueue = DispatchQueue(label: "NotchOrbit.voice.media", qos: .userInitiated)
 
-    /// Bounds the capture → playback latency at ~170 ms in the worst case (clock drift
-    /// between two devices; the FIFO drops the oldest frames when it fills).
+    /// Bounds the capture → playback latency (clock drift between two devices; the FIFO
+    /// trims itself back to `ringTarget` when it passes `ringHighWater`).
     private static let ringCapacity = 8192
+    static let ringHighWater = 4096
+    static let ringTarget = 1024
+    /// Longest a start may take before it is reported as failed. Echo cancellation's
+    /// three attempts take up to about six seconds.
+    private static let startTimeout: TimeInterval = 12
 
     private static let deniedMessage = "Microphone access is off. Allow NotchOrbit in System Settings › Privacy & Security › Microphone."
 
@@ -451,26 +746,48 @@ final class VoiceChanger: ObservableObject {
         // FaceTime's microphone picker changes the *system* input device. If that lands on
         // the loopback device while we run, the capture must move to the real mic again.
         deviceListener = AudioDevices.observeDefaultDevices { [weak self] in self?.devicesChanged() }
+        // A ticked app that opens or quits changes what there is to listen to.
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            appObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard let self, let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      let id = app.bundleIdentifier, self.settings.convertedApps.contains(id) else { return }
+                let settings = self.settings
+                // A moment for the app to appear in (or leave) the list of capturable apps.
+                self.audioQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.syncAppCapture(settings, force: true) }
+            })
+        }
     }
 
     private func devicesChanged() {
-        // macOS moves the system input itself (AirPods connecting, a USB mic plugged in);
-        // while "use as microphone" is on, calls must keep reading the loopback device.
-        if settings.useAsMicrophone { VirtualMicrophone.reassertIfNeeded() }
-        guard wantsRunning else { return }
-        if let route = activeRoute, routeStillValid(route) {
-            debugLog("[debug] voice changer: default audio device changed, routing unchanged, keeping the chain")
-            resumePlaybackIfStopped()
-            return
+        let settings = self.settings
+        let wants = wantsRunning
+        // A chain that failed while a call depends on it gets another go as soon as the
+        // devices move (a headset finishing its switch to call mode, a mic plugged in).
+        if case .failed = state, VoiceRecovery.applies(useAsMicrophone: settings.useAsMicrophone) { scheduleRecovery(after: 1) }
+        guard wants || settings.useAsMicrophone else { return }
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            // macOS moves the system input itself (AirPods connecting, a USB mic plugged in);
+            // while "use as microphone" is on, calls must keep reading the loopback device.
+            if settings.useAsMicrophone, let realMic = VirtualMicrophone.reassert() {
+                DispatchQueue.main.async { SettingsStore.shared.settings.stats.mic.restoreInputDeviceUID = realMic }
+            }
+            guard wants else { return }
+            if let route = self.activeRoute, Self.routeStillValid(route, settings: settings) {
+                debugLog("[debug] voice changer: default audio device changed, routing unchanged, keeping the chain")
+                self.resumePlaybackIfStopped()
+                self.refreshMonitor()
+            } else {
+                self.requestRestart("default audio device changed")
+            }
         }
-        scheduleRestart()
     }
 
-    /// Whether the chain built for `route` would be built the same way now.
-    private func routeStillValid(_ route: (input: String, output: String?, defaultOutput: String?, pinnedCapture: Bool)) -> Bool {
+    /// Whether the chain built for `route` would be built the same way now. Audio queue.
+    private static func routeStillValid(_ route: Route, settings: MicSettings) -> Bool {
         let inputs = AudioDevices.inputs()
         guard let realMic = Self.realMicrophone(settings: settings, inputs: inputs), realMic.uid == route.input else { return false }
-        let outputUID = settings.outputDeviceUID.flatMap { uid in AudioDevices.outputs().first { $0.uid == uid }?.uid }
+        let outputUID = settings.outputDeviceUID.flatMap { uid in AudioDevices.outputDevice(forUID: uid, in: AudioDevices.outputs()) != nil ? uid : nil }
         guard outputUID == route.output else { return false }
         // The voice-processing capture follows the default output on its own (it's the echo
         // reference); the plain engine pairs the mic with it explicitly, so it must restart.
@@ -480,6 +797,7 @@ final class VoiceChanger: ObservableObject {
 
     /// AVAudioEngine stops itself on a configuration change; start it again in place
     /// rather than rebuilding the capture (which would flip Bluetooth profiles again).
+    /// Audio queue.
     private func resumePlaybackIfStopped() {
         guard let playback, !playback.engine.isRunning else { return }
         do {
@@ -487,18 +805,26 @@ final class VoiceChanger: ObservableObject {
             debugLog("[debug] voice changer: playback engine resumed")
         } catch {
             debugLog("[debug] voice changer: playback engine couldn't resume:", error.localizedDescription)
-            scheduleRestart()
+            requestRestart("playback engine couldn't resume")
         }
     }
 
-    private func scheduleRestart() {
+    /// From any thread: ask the main thread for a restart.
+    private func requestRestart(_ reason: String) {
+        DispatchQueue.main.async { [weak self] in self?.scheduleRestart(reason) }
+    }
+
+    private func scheduleRestart(_ reason: String) {
+        guard wantsRunning else { return }
         restartWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.wantsRunning else { return }
-            debugLog("[debug] voice changer: default audio device changed, restarting capture")
-            self.teardown()
-            self.wantsRunning = false
-            self.startIfNeeded()
+            guard self.restarts.allow(now: CACurrentMediaTime()) else {
+                self.fail("The audio devices keep changing, so the microphone was stopped. Reopen the Mic tab to try again.")   // retried by itself while Use as Mic is on
+                return
+            }
+            debugLog("[debug] voice changer: restarting the chain:", reason)
+            self.relaunch()
         }
         restartWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
@@ -511,10 +837,10 @@ final class VoiceChanger: ObservableObject {
         let systemDefault = AudioDevices.defaultDevice(input: true).flatMap { id in inputs.first { $0.id == id } }
         let remembered = settings.restoreInputDeviceUID.flatMap { uid in inputs.first { $0.uid == uid } }
         return [chosen, systemDefault, remembered].compactMap { $0 }.first { !AudioDevices.isLoopback($0) }
-            ?? inputs.first { !AudioDevices.isLoopback($0) }
+            ?? AudioDevices.fallbackMicrophone(inputs.filter { !AudioDevices.isLoopback($0) }) { AudioDevices.transport(of: $0.id) }
     }
 
-    // MARK: Lifecycle
+    // MARK: Lifecycle (main thread)
 
     private func reconcile() {
         let should = panelOpen || (armed && settings.stayOn && settings.playthrough) || settings.useAsMicrophone
@@ -533,22 +859,22 @@ final class VoiceChanger: ObservableObject {
         guard !wantsRunning else { return }
         wantsRunning = true
         guard Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") != nil else {
-            fail("The microphone needs the app bundle. Build with build.sh and launch NotchOrbit.app.")
+            fail("The microphone needs the app bundle. Build with build.sh and launch NotchOrbit.app.", retry: false)
             return
         }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized:
-            startEngines()
+            launch()
         case .notDetermined:
             state = .starting
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
                 DispatchQueue.main.async {
                     guard let self, self.wantsRunning else { return }
-                    if granted { self.startEngines() } else { self.fail(Self.deniedMessage) }
+                    if granted { self.launch() } else { self.fail(Self.deniedMessage, retry: false) }
                 }
             }
         default:
-            fail(Self.deniedMessage)
+            fail(Self.deniedMessage, retry: false)
         }
     }
 
@@ -559,24 +885,133 @@ final class VoiceChanger: ObservableObject {
         reconcile()
     }
 
-    /// Stops listening, finishing any recording first.
+    /// Stops listening, finishing any recording first. Returns at once; the engines are
+    /// taken down on the audio queue.
     func stop() {
-        guard wantsRunning || capture != nil || playback != nil else { return }
+        guard wantsRunning || state != .idle else { return }
         if Debug.enabled { debugLog("[debug] voice changer stop") }
         wantsRunning = false
-        teardown()
+        restartWork?.cancel()
+        recoveryWork?.cancel()
+        restarts.reset()
+        recovery.reset()
+        invalidateChain()
         state = .idle
         inputName = nil
         echoCancellationActive = false
     }
 
-    private func teardown() {
+    /// Builds a fresh chain for the current settings (the old one is taken down first).
+    private func relaunch() {
         _ = finishRecording()
+        wantsRunning = false
+        startIfNeeded()
+    }
+
+    private func launch() {
+        let generation = self.generation.update { $0 += 1 }
+        let settings = self.settings
+        recoveryWork?.cancel()
+        healthTimer?.invalidate()
+        healthTimer = nil
+        runningSampleRate = nil
+        loggedFirstBuffer = false
+        state = .starting
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.startTimeout) { [weak self] in
+            guard let self, self.generation.get() == generation, self.state == .starting else { return }
+            self.fail("The audio system didn't respond. Check the microphone and output in Settings › Microphone, then reopen the Mic tab.")
+        }
+        audioQueue.async { [weak self] in self?.buildChain(settings: settings, generation: generation) }
+    }
+
+    /// Drops whatever chain exists or is being built: its results are ignored from here on.
+    private func invalidateChain() {
+        generation.update { $0 += 1 }
+        _ = finishRecording()
+        healthTimer?.invalidate()
+        healthTimer = nil
+        runningSampleRate = nil
+        audioQueue.async { [weak self] in self?.teardownChain() }
+    }
+
+    /// Reports a failure. The chain is no longer wanted after it, so the next reason to
+    /// run (the Mic tab opening, a setting changing, a retry) starts it afresh; before,
+    /// a failed chain still counted as wanted and nothing ever started it again.
+    private func fail(_ message: String, retry: Bool = true) {
+        invalidateChain()
+        wantsRunning = false
+        state = .failed(message)
+        echoCancellationActive = false
+        debugLog("[debug] voice changer:", message)
+        if retry, VoiceRecovery.applies(useAsMicrophone: settings.useAsMicrophone) {
+            scheduleRecovery(after: recovery.nextDelay())
+        }
+    }
+
+    private func scheduleRecovery(after delay: TimeInterval) {
+        recoveryWork?.cancel()
+        debugLog("[debug] voice changer: trying again in", delay, "s")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, case .failed = self.state else { return }
+            self.reconcile()
+        }
+        recoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Applies a result from the audio queue on the main thread, unless the chain it
+    /// belongs to has been stopped or replaced in the meantime.
+    private func publish(_ generation: Int, _ change: @escaping (VoiceChanger) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation.get() == generation else { return }
+            change(self)
+        }
+    }
+
+    private func didStart() {
+        state = .running
+        healthyChecks = 0
+        var health = VoiceHealth(sink: sinkCalls, source: sourceCalls)
+        healthTimer?.invalidate()
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            guard let self, self.state == .running else { return }
+            switch health.check(sink: self.sinkCalls, source: self.sourceCalls) {
+            case .healthy:
+                // Ten seconds of sound: whatever made the chain fail before is over.
+                self.healthyChecks += 1
+                if self.healthyChecks == 5 { self.recovery.reset() }
+            case .resumePlayback:
+                self.audioQueue.async { [weak self] in self?.resumePlaybackIfStopped() }
+            case .restartCapture:
+                self.scheduleRestart("the microphone stopped delivering audio")
+            case .restartPlayback:
+                self.scheduleRestart("the output stopped taking audio")
+            }
+        }
+        healthTimer?.tolerance = 0.5
+    }
+
+    // MARK: Engines (audio queue)
+
+    private func teardownChain() {
+        stopMonitor()
+        stopAppCapture()
         if let playback {
             playback.wet.removeTap(onBus: 0)
+            playback.player.stop()
             playback.engine.stop()
+            // Whatever was playing went with the chain.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.nowPlaying != nil else { return }
+                self.mediaToken += 1
+                self.nowPlaying = nil
+            }
             if let aggregate = playback.aggregate { AudioHardwareDestroyAggregateDevice(aggregate) }
         }
+        // Freed only now: the playback engine's render block reads the app sound into
+        // this buffer until the engine has stopped.
+        appRing = nil
+        appScratch = nil
         capture?.stop()
         engineObservers.forEach(NotificationCenter.default.removeObserver)
         engineObservers = []
@@ -584,48 +1019,58 @@ final class VoiceChanger: ObservableObject {
         playback = nil
         capture = nil
         scratch = nil
+        mediaSource = nil
     }
 
     private func watchConfiguration(of engine: AVAudioEngine, label: String) {
         let token = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
-                                                           queue: .main) { [weak self] _ in
-            guard let self, self.wantsRunning else { return }
-            debugLog("[debug] voice changer:", label, "engine configuration changed")
-            if engine === self.playback?.engine { self.resumePlaybackIfStopped() } else { self.scheduleRestart() }
+                                                           queue: nil) { [weak self] _ in
+            self?.audioQueue.async { [weak self] in
+                guard let self else { return }
+                debugLog("[debug] voice changer:", label, "engine configuration changed")
+                if engine === self.playback?.engine {
+                    self.resumePlaybackIfStopped()
+                } else if case .engine(let current, _) = self.capture, current === engine {
+                    self.requestRestart("capture engine configuration changed")
+                }
+            }
         }
         engineObservers.append(token)
     }
 
-    private func fail(_ message: String) {
-        teardown()
-        state = .failed(message)
-        echoCancellationActive = false
-        debugLog("[debug] voice changer:", message)
+    /// A build that can't finish: take down what was built and report why.
+    private func abandonBuild(_ message: String, generation: Int) {
+        teardownChain()
+        publish(generation) { $0.fail(message) }
     }
 
-    private func startEngines() {
-        state = .starting
+    private func buildChain(settings: MicSettings, generation: Int, allowVoiceProcessing: Bool = true) {
+        let began = CACurrentMediaTime()
+        teardownChain()
+        // Stopped or restarted while this start waited its turn on the queue.
+        guard self.generation.get() == generation else { return }
         let inputs = AudioDevices.inputs()
         let outputs = AudioDevices.outputs()
-        let outputID = settings.outputDeviceUID.flatMap { uid in outputs.first { $0.uid == uid }?.id }
+        let outputID = settings.outputDeviceUID.flatMap { uid in AudioDevices.outputDevice(forUID: uid, in: outputs) }
         let defaultInput = AudioDevices.defaultDevice(input: true)
         let defaultOutput = AudioDevices.defaultDevice(input: false)
-        let ring = VoiceRingBuffer(capacity: Self.ringCapacity)
+        let ring = VoiceRingBuffer(capacity: Self.ringCapacity, highWater: Self.ringHighWater, target: Self.ringTarget)
 
         // ---- Capture ----
         guard let realMic = Self.realMicrophone(settings: settings, inputs: inputs) else {
-            fail("No microphone found on this Mac.")
+            abandonBuild("No microphone found on this Mac.", generation: generation)
             return
         }
         var capture: Capture?
         var captureRate: Double = 0
         var pendingVoiceProcessing: VoiceProcessingCapture?
-        if settings.echoCancellation {
+        if settings.echoCancellation, allowVoiceProcessing {
             // Apple's voice processing: the echo reference is the system default output.
             // The input side is pinned to the real mic, because the system default input
             // is the loopback device while "use as microphone" is on.
             let pin = realMic.id != defaultInput ? realMic.id : nil
-            if let vp = VoiceProcessingCapture(ring: ring, inputDevice: pin, counter: { [weak self] in self?.sinkCalls += 1 }) {
+            if let vp = VoiceProcessingCapture(ring: ring, inputDevice: pin, queue: audioQueue,
+                                               counter: { [weak self] in self?.sinkCalls += 1 }) {
                 capture = .voiceProcessing(vp)
                 captureRate = VoiceProcessingCapture.sampleRate
                 pendingVoiceProcessing = vp
@@ -650,7 +1095,7 @@ final class VoiceChanger: ObservableObject {
             let hardware = input.outputFormat(forBus: 0)
             guard hardware.sampleRate > 0, hardware.channelCount > 0 else {
                 if let captureAggregate { AudioHardwareDestroyAggregateDevice(captureAggregate) }
-                fail("That microphone isn't available right now.")
+                abandonBuild("That microphone isn't available right now.", generation: generation)
                 return
             }
             let channels = Int(hardware.channelCount)
@@ -680,18 +1125,18 @@ final class VoiceChanger: ObservableObject {
         guard let capture,
               let mono = AVAudioFormat(standardFormatWithSampleRate: captureRate, channels: 1),
               let stereo = AVAudioFormat(standardFormatWithSampleRate: captureRate, channels: 2) else {
-            fail("No microphone found on this Mac.")
+            abandonBuild("No microphone found on this Mac.", generation: generation)
             return
         }
         let voiceProcessing = pendingVoiceProcessing != nil
-        let captureName: String? = realMic.name
 
         // ---- Playback engine ----
         let playEngine = AVAudioEngine()
         var playAggregate: AudioDeviceID?
         if let outputID, outputID != defaultOutput, let outputUID = AudioDevices.uid(of: outputID) {
-            if inputs.contains(where: { $0.id == outputID }) {
-                // Has an input side too (loopback devices, USB interfaces): usable as is.
+            if inputs.contains(where: { $0.id == outputID }) || outputUID == AudioDevices.driverFeedUID {
+                // Has an input side too (loopback devices, USB interfaces), or is the
+                // driver's feed, which exists to be played into: usable as is.
                 Self.setDevice(outputID, on: playEngine.outputNode)
             } else if let inputUID = defaultInput.flatMap(AudioDevices.uid(of:)),
                       let made = AudioDevices.makeAggregate(inputUID: inputUID, outputUID: outputUID) {
@@ -699,15 +1144,28 @@ final class VoiceChanger: ObservableObject {
                 Self.setDevice(made, on: playEngine.outputNode)
             }
         }
+        let dynamics = VoiceDynamics(sampleRate: captureRate)
+        // Apps deliver about 20 ms at a time; a little is kept in hand so their sound doesn't break up.
+        let appRing = VoiceRingBuffer(capacity: 16384, highWater: 9600, target: 2880)
+        let appScratch = UnsafeMutablePointer<Float>.allocate(capacity: Self.ringCapacity)
+        self.appRing = appRing
+        self.appScratch = appScratch
         let source = AVAudioSourceNode(format: mono) { [weak self] _, _, frameCount, list -> OSStatus in
             self?.sourceCalls += 1
             let buffers = UnsafeMutableAudioBufferListPointer(list)
             guard let first = buffers.first, let samples = first.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
-            ring.read(into: samples, count: Int(frameCount))
+            let n = Int(frameCount)
+            ring.read(into: samples, count: n)
+            // Mute, gate and boost are for the voice; the apps' sound joins after them.
+            dynamics.process(samples, count: n)
+            if n <= VoiceChanger.ringCapacity, appRing.available > 0 {
+                appRing.read(into: appScratch, count: n)
+                vDSP_vadd(samples, 1, appScratch, 1, samples, 1, vDSP_Length(n))
+            }
             return noErr
         }
-        let playback = Playback(engine: playEngine, source: source, stereo: stereo, aggregate: playAggregate)
-        for node in [playback.source, playback.pitch, playback.distortion, playback.eq, playback.delay, playback.reverb, playback.wet] as [AVAudioNode] {
+        let playback = Playback(engine: playEngine, source: source, dynamics: dynamics, stereo: stereo, aggregate: playAggregate)
+        for node in [playback.source, playback.pitch, playback.distortion, playback.eq, playback.delay, playback.reverb, playback.wet, playback.player] as [AVAudioNode] {
             playEngine.attach(node)
         }
         playEngine.connect(playback.source, to: playback.pitch, format: mono)
@@ -717,6 +1175,7 @@ final class VoiceChanger: ObservableObject {
         playEngine.connect(playback.delay, to: playback.reverb, format: mono)
         playEngine.connect(playback.reverb, to: playback.wet, format: stereo)
         playEngine.connect(playback.wet, to: playEngine.mainMixerNode, format: stereo)
+        playEngine.connect(playback.player, to: playback.wet, format: stereo)
         playback.eq.bands[0].filterType = .highPass
         playback.eq.bands[1].filterType = .lowPass
         playback.wet.installTap(onBus: 0, bufferSize: 4096, format: stereo) { [weak self] buffer, _ in
@@ -726,8 +1185,7 @@ final class VoiceChanger: ObservableObject {
 
         self.capture = capture
         self.playback = playback
-        loggedFirstBuffer = false
-        applyParameters()
+        apply(settings)
         watchConfiguration(of: playEngine, label: "playback")
         if case .engine(let engine, _) = capture { watchConfiguration(of: engine, label: "capture") }
 
@@ -739,40 +1197,44 @@ final class VoiceChanger: ObservableObject {
             playEngine.prepare()
             try playEngine.start()
         } catch {
-            fail("Microphone unavailable: \(error.localizedDescription)")
+            abandonBuild("Microphone unavailable: \(error.localizedDescription)", generation: generation)
             return
+        }
+        activeRoute = (input: realMic.uid, output: outputID.flatMap(AudioDevices.uid(of:)),
+                       defaultOutput: defaultOutput.flatMap(AudioDevices.uid(of:)), pinnedCapture: voiceProcessing)
+        let micName = realMic.name
+        publish(generation) { changer in
+            changer.echoCancellationActive = voiceProcessing
+            changer.inputName = micName
+            changer.runningSampleRate = captureRate
+            if !voiceProcessing { changer.didStart() }
         }
         if let vp = pendingVoiceProcessing {
             // The voice-processing unit needs a moment after the device is pinned, and its
             // input side occasionally never comes up; `start` waits, verifies and retries.
             vp.start { [weak self] ok in
-                if Debug.enabled {
-                    debugLog("[debug] voice processing start completion:", ok, "current:", self?.playback?.engine === playEngine)
-                }
-                guard let self, self.playback?.engine === playEngine else { return }   // superseded
+                guard let self else { return }
+                let current = self.playback?.engine === playEngine
+                if Debug.enabled { debugLog("[debug] voice processing start completion:", ok, "current:", current) }
+                guard current else { return }   // superseded
                 if ok {
-                    self.state = .running
+                    self.publish(generation) { $0.didStart() }
                 } else {
-                    self.fail("Echo cancellation couldn't start on \(realMic.name). Turn it off in Settings › Microphone to use the plain capture.")
+                    // Silence is worse than an echo: carry on with the plain capture.
+                    debugLog("[debug] voice changer: echo cancellation couldn't start on", micName, "- capturing without it")
+                    self.buildChain(settings: settings, generation: generation, allowVoiceProcessing: false)
                 }
             }
-        } else {
-            state = .running
         }
-        echoCancellationActive = voiceProcessing
-        inputName = captureName ?? "Microphone"
-        activeRoute = (input: realMic.uid, output: outputID.flatMap(AudioDevices.uid(of:)),
-                       defaultOutput: defaultOutput.flatMap(AudioDevices.uid(of:)), pinnedCapture: voiceProcessing)
         if Debug.enabled {
-            debugLog("[debug] voice changer running:", inputName ?? "?", "→", outputID.flatMap(AudioDevices.name(of:)) ?? "default output",
+            debugLog("[debug] voice changer chain built in", Int((CACurrentMediaTime() - began) * 1000), "ms off the main thread:", micName, "→", outputID.flatMap(AudioDevices.name(of:)) ?? "default output",
                      "rate:", captureRate, "effect:", settings.effect.rawValue, "playthrough:", settings.playthrough,
                      "echo cancellation:", voiceProcessing)
             sinkCalls = 0; sourceCalls = 0; tapCalls = 0
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            audioQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self else { return }
                 debugLog("[debug] voice changer after 1.5 s: sink", self.sinkCalls, "source", self.sourceCalls, "tap", self.tapCalls,
-                         "capture running:", self.capture?.isRunning ?? false, "playback running:", self.playback?.engine.isRunning ?? false,
-                         "state:", self.state)
+                         "capture running:", self.capture?.isRunning ?? false, "playback running:", self.playback?.engine.isRunning ?? false)
             }
         }
     }
@@ -794,6 +1256,12 @@ final class VoiceChanger: ObservableObject {
 
     /// Pushes the current effect, fine-tuning and playthrough volume into the nodes.
     private func applyParameters() {
+        let settings = self.settings
+        audioQueue.async { [weak self] in self?.apply(settings) }
+    }
+
+    /// Audio queue.
+    private func apply(_ settings: MicSettings) {
         guard let chain = playback else { return }
         let p = settings.effect.params
         let amount = Float(settings.amount / 100)
@@ -801,6 +1269,8 @@ final class VoiceChanger: ObservableObject {
         chain.pitch.pitch = cents
         chain.pitch.bypass = abs(cents) < 1
 
+        chain.dynamics.configure(settings.dynamics)
+        chain.player.volume = Self.mediaGain(settings)
         if let preset = p.distortionPreset, p.distortionMix * amount > 0.5 {
             chain.distortion.loadFactoryPreset(preset)
             chain.distortion.preGain = p.distortionPreGain
@@ -829,7 +1299,238 @@ final class VoiceChanger: ObservableObject {
         low.frequency = p.lowPass ?? 20000
         low.bypass = p.lowPass == nil || amount < 0.05
 
-        chain.engine.mainMixerNode.outputVolume = settings.playthrough ? Float(settings.volume / 100) : 0
+        chain.engine.mainMixerNode.outputVolume = Self.outputVolume(settings)
+        syncMonitor(settings)
+        appliedSettings = settings
+        syncAppCapture(settings)
+    }
+
+    // MARK: Sound from other apps
+
+    /// Starts, restarts or stops listening to the ticked apps so it matches `settings`.
+    /// Audio queue. A problem here (no Screen Recording access) never stops the voice.
+    private func syncAppCapture(_ settings: MicSettings, force: Bool = false) {
+        guard playback != nil, let appRing else { return stopAppCapture() }
+        let wanted = settings.convertedApps.sorted()
+        guard force || wanted != capturedApps else { return }
+        stopAppCapture()
+        capturedApps = wanted
+        guard !wanted.isEmpty else {
+            DispatchQueue.main.async { [weak self] in self?.appSoundProblem = nil }
+            return
+        }
+        let capture = SystemAudioCapture(ring: appRing, bundleIDs: wanted)
+        appCapture = capture
+        capture.onStop = { [weak self] in
+            // The system ends the stream on sleep and on some display changes.
+            self?.audioQueue.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.appCapture === capture else { return }
+                self.syncAppCapture(self.appliedSettings, force: true)
+            }
+        }
+        capture.start { [weak self] problem in
+            if let problem { debugLog("[debug] app sound:", problem) }
+            DispatchQueue.main.async { [weak self] in self?.appSoundProblem = problem }
+        }
+        debugLog("[debug] app sound: listening to", wanted)
+    }
+
+    private func stopAppCapture() {
+        appCapture?.stop()
+        appCapture = nil
+        capturedApps = nil
+    }
+
+    // MARK: Hearing it yourself
+
+    /// Whether a copy of the voice should also play on the system's output: only while
+    /// the chain itself plays into the microphone other apps read, and Play Through is on.
+    static func monitorWanted(_ settings: MicSettings) -> Bool {
+        settings.useAsMicrophone && settings.playthrough
+    }
+
+    /// The device a copy of the call's sound can be read from: the microphone other apps
+    /// read. The driver's feed is output-only, so its microphone side is read; a
+    /// loopback device (BlackHole) is its own microphone.
+    static func monitorSourceUID(outputDeviceUID: String?) -> String? {
+        guard let uid = outputDeviceUID else { return nil }
+        return uid == AudioDevices.driverFeedUID ? AudioDevices.driverMicrophoneUID : uid
+    }
+
+    /// Audio queue.
+    private func syncMonitor(_ settings: MicSettings) {
+        guard let chain = playback, Self.monitorWanted(settings) else { return stopMonitor() }
+        if monitor == nil { startMonitor(settings: settings, sampleRate: chain.stereo.sampleRate) }
+        monitor?.engine.mainMixerNode.outputVolume = Float(settings.volume / 100)
+    }
+
+    /// Audio queue: the system's output moved (headphones connected): follow it.
+    private func refreshMonitor() {
+        guard let monitor else { return }
+        let output = AudioDevices.defaultDevice(input: false).flatMap(AudioDevices.uid(of:))
+        if monitor.aggregate != nil, output != monitor.outputUID {
+            stopMonitor()
+            syncMonitor(appliedSettings)
+        } else if !monitor.engine.isRunning {
+            do { try monitor.engine.start() } catch { stopMonitor() }
+        }
+    }
+
+    private func startMonitor(settings: MicSettings, sampleRate: Double) {
+        let made = makeDirectMonitor(settings) ?? makeTapMonitor(sampleRate: sampleRate)
+        guard let made else { return }
+        monitor = made
+        let engine = made.engine
+        // The engine stops itself when the output device changes (headphones plugged in).
+        monitorObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            self?.audioQueue.async { [weak self] in
+                guard let self, self.monitor?.engine === engine else { return }
+                self.refreshMonitor()
+            }
+        }
+    }
+
+    /// One engine that reads the microphone other apps read and plays it on the system's
+    /// output, a few hundredths of a second behind: what you hear is what the call gets.
+    private func makeDirectMonitor(_ settings: MicSettings) -> Monitor? {
+        guard let sourceUID = Self.monitorSourceUID(outputDeviceUID: settings.outputDeviceUID),
+              let outputUID = AudioDevices.defaultDevice(input: false).flatMap(AudioDevices.uid(of:)),
+              sourceUID != outputUID, outputUID != settings.outputDeviceUID,
+              let aggregate = AudioDevices.makeAggregate(inputUID: sourceUID, outputUID: outputUID, tag: "monitor") else { return nil }
+        let engine = AVAudioEngine()
+        Self.setDevice(aggregate, on: engine.inputNode)
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            AudioHardwareDestroyAggregateDevice(aggregate)
+            return nil
+        }
+        engine.connect(engine.inputNode, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = Float(settings.volume / 100)
+        do { try engine.start() } catch {
+            debugLog("[debug] voice changer: direct monitor couldn't start:", error.localizedDescription)
+            AudioHardwareDestroyAggregateDevice(aggregate)
+            return nil
+        }
+        debugLog("[debug] voice changer: monitor started, reading the call's microphone directly, format", format)
+        return Monitor(engine: engine, ring: nil, aggregate: aggregate, outputUID: outputUID)
+    }
+
+    /// The fallback: a copy from the meter's tap, which hands over about a tenth of a
+    /// second at a time, so it is that much behind the voice.
+    private func makeTapMonitor(sampleRate: Double) -> Monitor? {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1) else { return nil }
+        let ring = VoiceRingBuffer(capacity: 24000, highWater: 14400, target: 4800)
+        let engine = AVAudioEngine()
+        let source = AVAudioSourceNode(format: format) { _, _, frameCount, list -> OSStatus in
+            let buffers = UnsafeMutableAudioBufferListPointer(list)
+            guard let first = buffers.first, let samples = first.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+            ring.read(into: samples, count: Int(frameCount))
+            return noErr
+        }
+        engine.attach(source)
+        engine.connect(source, to: engine.mainMixerNode, format: format)
+        do { try engine.start() } catch {
+            debugLog("[debug] voice changer: monitor couldn't start:", error.localizedDescription)
+            return nil
+        }
+        fileLock.lock()
+        monitorRing = ring
+        fileLock.unlock()
+        debugLog("[debug] voice changer: monitor on the system output started (from the tap)")
+        return Monitor(engine: engine, ring: ring, aggregate: nil, outputUID: nil)
+    }
+
+    private func stopMonitor() {
+        guard let monitor else { return }
+        fileLock.lock()
+        monitorRing = nil
+        fileLock.unlock()
+        if let monitorObserver { NotificationCenter.default.removeObserver(monitorObserver) }
+        monitorObserver = nil
+        monitor.engine.stop()
+        if let aggregate = monitor.aggregate { AudioHardwareDestroyAggregateDevice(aggregate) }
+        self.monitor = nil
+    }
+
+    /// How loud the chain plays into its output device. Play Through is what lets you
+    /// hear yourself; "Use as Mic" needs the output whether or not that is on, because
+    /// the output is the microphone other apps read. Switching Play Through off while it
+    /// was on used to silence the call.
+    static func outputVolume(_ settings: MicSettings) -> Float {
+        guard settings.playthrough || settings.useAsMicrophone else { return 0 }
+        // The playback volume is for your own ears; a call gets the voice at full level.
+        return settings.useAsMicrophone ? 1 : Float(settings.volume / 100)
+    }
+
+    // MARK: Sounds, music and videos
+
+    /// How loud a file is mixed into the voice. Mute is for the microphone only: sounds
+    /// keep playing while you are muted.
+    static func mediaGain(_ settings: MicSettings) -> Float {
+        Float(min(100, max(0, settings.mediaVolume)) / 100)
+    }
+
+    /// Plays a file into the voice, after the effects, so it reaches whatever the voice
+    /// reaches: the call while "Use as Mic" is on, the speakers with Play Through, and a
+    /// recording. Replaces whatever was playing.
+    func playMedia(_ url: URL) {
+        guard state == .running else {
+            onMediaError?("The microphone isn't running yet, so there is nothing to play the sound into.")
+            return
+        }
+        mediaToken += 1
+        let token = mediaToken
+        let settings = self.settings
+        nowPlaying = url
+        mediaQueue.async { [weak self] in
+            // Off the audio queue: a video's sound track is exported first, which takes a while.
+            let opened = Result { try MediaSource.open(url) }
+            self?.audioQueue.async { [weak self] in
+                guard let self else { return }
+                switch opened {
+                case .success(let source): self.startPlayer(source, token: token, settings: settings)
+                case .failure(let error): self.mediaEnded(token, error: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func stopMedia() {
+        mediaToken += 1
+        nowPlaying = nil
+        audioQueue.async { [weak self] in
+            self?.playback?.player.stop()
+            self?.mediaSource = nil
+        }
+    }
+
+    /// Audio queue.
+    private func startPlayer(_ source: MediaSource, token: Int, settings: MicSettings) {
+        guard let chain = playback, chain.engine.isRunning else {
+            mediaEnded(token, error: "The microphone stopped before the sound could play.")
+            return
+        }
+        chain.player.stop()
+        // The player doesn't convert sample rates or channel counts; the mixer it feeds
+        // does, so it is connected again in each file's own format.
+        chain.engine.disconnectNodeOutput(chain.player)
+        chain.engine.connect(chain.player, to: chain.wet, format: source.file.processingFormat)
+        mediaSource = source
+        chain.player.volume = Self.mediaGain(settings)
+        chain.player.scheduleFile(source.file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            self?.mediaEnded(token, error: nil)
+        }
+        chain.player.play()
+        debugLog("[debug] voice changer: playing", source.file.url.lastPathComponent, "format", source.file.processingFormat)
+    }
+
+    /// From any thread: the file finished, was replaced, or failed.
+    private func mediaEnded(_ token: Int, error: String?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.mediaToken == token else { return }
+            self.nowPlaying = nil
+            if let error { self.onMediaError?(error) }
+        }
     }
 
     // MARK: Audio thread
@@ -838,20 +1539,24 @@ final class VoiceChanger: ObservableObject {
         guard let data = buffer.floatChannelData else { return }
         let n = Int(buffer.frameLength)
         guard n > 0 else { return }
-        let samples = data[0]
-        var sum: Float = 0
-        var maxAbs: Float = 0
-        for i in 0..<n {
-            let v = samples[i]
-            sum += v * v
-            maxAbs = max(maxAbs, abs(v))
-        }
-        let rms = (sum / Float(n)).squareRoot()
         fileLock.lock()
         if let file {
             do { try file.write(from: buffer) } catch { debugLog("[debug] voice recording write failed:", error) }
         }
+        let monitorRing = self.monitorRing
         fileLock.unlock()
+        if let monitorRing {
+            if monitorMix.count < n { monitorMix = [Float](repeating: 0, count: n) }
+            let channels = (0 ..< Int(buffer.format.channelCount)).map { UnsafeBufferPointer(start: data[$0], count: n) }
+            SystemAudioCapture.mixToMono(channels, interleaved: false, channels: channels.count, frames: n, into: &monitorMix)
+            monitorMix.withUnsafeBufferPointer { monitorRing.write($0.baseAddress!, count: n) }
+        }
+        // Nobody is looking at the meter while the voice only feeds a call.
+        guard meteringWanted || Debug.enabled else { return }
+        var rms: Float = 0
+        var maxAbs: Float = 0
+        vDSP_rmsqv(data[0], 1, &rms, vDSP_Length(n))
+        vDSP_maxmgv(data[0], 1, &maxAbs, vDSP_Length(n))
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if !self.loggedFirstBuffer, Debug.enabled {
@@ -866,7 +1571,7 @@ final class VoiceChanger: ObservableObject {
 
     /// Starts writing the processed voice to a new .m4a in `directory`.
     func startRecording(into directory: URL) -> Error? {
-        guard state == .running, let playback else {
+        guard state == .running, let sampleRate = runningSampleRate else {
             return NSError(domain: "NotchOrbit", code: 1,
                            userInfo: [NSLocalizedDescriptionKey: "The microphone isn't running yet"])
         }
@@ -878,7 +1583,7 @@ final class VoiceChanger: ObservableObject {
             let url = directory.appendingPathComponent("NotchOrbit Voice \(formatter.string(from: Date())).m4a")
             let settings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: playback.stereo.sampleRate,
+                AVSampleRateKey: sampleRate,
                 AVNumberOfChannelsKey: 2,
                 AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
             ]
@@ -933,6 +1638,9 @@ final class VoiceProcessingCapture {
     private let ring: VoiceRingBuffer
     private let counter: () -> Void
     private let inputDevice: AudioDeviceID?
+    /// Everything but the realtime callback runs here (the voice changer's audio queue):
+    /// initialising the unit loads its noise model and can take a noticeable moment.
+    private let queue: DispatchQueue
     private let scratch: UnsafeMutablePointer<Float>
     private let scratchCapacity = 8192
     private var inputCallbacks = 0
@@ -940,10 +1648,11 @@ final class VoiceProcessingCapture {
     private var cancelled = false
 
     /// Creates the unit and pins its input device. Configuration and start happen in `start`.
-    init?(ring: VoiceRingBuffer, inputDevice: AudioDeviceID?, counter: @escaping () -> Void) {
+    init?(ring: VoiceRingBuffer, inputDevice: AudioDeviceID?, queue: DispatchQueue, counter: @escaping () -> Void) {
         self.ring = ring
         self.counter = counter
         self.inputDevice = inputDevice
+        self.queue = queue
         scratch = .allocate(capacity: scratchCapacity)
         guard let unit = Self.makeUnit(inputDevice: inputDevice) else { scratch.deallocate(); return nil }
         self.unit = unit
@@ -969,6 +1678,14 @@ final class VoiceProcessingCapture {
             ("enable input", AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enabled, size)),
             ("enable output", AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &enabled, size)),
         ]
+        if #available(macOS 14.0, *) {
+            // By default the unit turns everything else the Mac plays down while it runs,
+            // which would be the call itself. Ask for the least ducking it offers.
+            var ducking = AUVoiceIOOtherAudioDuckingConfiguration(mEnableAdvancedDucking: false, mDuckingLevel: .min)
+            let status = AudioUnitSetProperty(unit, kAUVoiceIOProperty_OtherAudioDuckingConfiguration, kAudioUnitScope_Global, 0,
+                                              &ducking, UInt32(MemoryLayout<AUVoiceIOOtherAudioDuckingConfiguration>.size))
+            if status != noErr { debugLog("[debug] voice processing: couldn't lower ducking, status \(status)") }
+        }
         if let inputDevice {
             var device = inputDevice
             // The unit keeps separate devices per scope: global = output (echo reference,
@@ -1017,7 +1734,7 @@ final class VoiceProcessingCapture {
 
     /// Waits for the device to settle, starts, and checks that input frames actually
     /// arrive; if they don't, the unit is rebuilt and tried again. `completion` gets the
-    /// final outcome on the main thread.
+    /// final outcome on `queue`.
     func start(completion: @escaping (Bool) -> Void) {
         attempt(1, completion: completion)
     }
@@ -1025,7 +1742,7 @@ final class VoiceProcessingCapture {
     private func attempt(_ number: Int, completion: @escaping (Bool) -> Void) {
         guard !cancelled, let unit else { return completion(false) }
         if Debug.enabled { debugLog("[debug] voice processing attempt", number, "pinned:", inputDevice as Any) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay) { [weak self] in
+        queue.asyncAfter(deadline: .now() + Self.settleDelay) { [weak self] in
             guard let self, !self.cancelled, self.unit == unit else {
                 if Debug.enabled { debugLog("[debug] voice processing attempt", number, "abandoned (cancelled:", self?.cancelled as Any, ")") }
                 return completion(false)
@@ -1033,7 +1750,7 @@ final class VoiceProcessingCapture {
             guard self.configure(unit), AudioOutputUnitStart(unit) == noErr else { return self.retry(number, completion: completion) }
             self.isRunning = true
             self.inputCallbacks = 0
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self.queue.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 guard let self, !self.cancelled, self.unit == unit else { return completion(false) }
                 if self.inputCallbacks > 0 {
                     completion(true)
@@ -1080,8 +1797,8 @@ final class VoiceProcessingCapture {
 // MARK: - Virtual microphone
 
 /// Turns the changed voice into a microphone for other apps (FaceTime, Teams, Zoom,
-/// WhatsApp…): the playback engine renders into a loopback driver such as BlackHole, a
-/// system-wide "NotchOrbit Microphone" device is published around it, and that device is
+/// Slack…): the playback engine renders into a loopback driver such as BlackHole, a
+/// system-wide "Notch Orbit Mic" device is published around it, and that device is
 /// made the system default input (FaceTime can only use the system default; apps with
 /// their own picker list it by name or offer "same as system"). NotchOrbit keeps
 /// capturing the real microphone explicitly, so the loopback device never feeds back.
@@ -1107,31 +1824,58 @@ enum VirtualMicrophone {
 
     /// The device other apps pick as the microphone: the published "NotchOrbit
     /// Microphone" while the feature is on, otherwise the loopback driver it would wrap.
-    static var device: AudioDeviceInfo? { AudioDevices.virtualMicrophone() ?? AudioDevices.loopbackDevice() }
+    static var device: AudioDeviceInfo? { AudioDevices.driverMicrophone() ?? AudioDevices.virtualMicrophone() ?? AudioDevices.loopbackDevice() }
+
+    /// The microphone other apps read and the output NotchOrbit plays into to feed it.
+    struct Target {
+        let microphone: AudioDeviceInfo
+        let feedUID: String
+    }
+
+    /// Which pair to use: the driver's own when it is installed (given by its microphone
+    /// being listed and its hidden feed resolving), else the published aggregate around
+    /// a loopback device.
+    static func prefersDriver(driverMicrophoneListed: Bool, feedResolves: Bool) -> Bool {
+        driverMicrophoneListed && feedResolves
+    }
+
+    private static func driverTarget() -> Target? {
+        guard let microphone = AudioDevices.driverMicrophone(),
+              prefersDriver(driverMicrophoneListed: true, feedResolves: AudioDevices.device(forUID: AudioDevices.driverFeedUID) != nil) else { return nil }
+        // An aggregate left from before the driver was installed would be a second entry.
+        AudioDevices.unpublishVirtualMicrophone()
+        return Target(microphone: microphone, feedUID: AudioDevices.driverFeedUID)
+    }
+
+    private static func target() throws -> Target {
+        if let driver = driverTarget() { return driver }
+        guard let loopback = AudioDevices.loopbackDevice() else { throw Failure.noLoopbackDevice }
+        guard let published = AudioDevices.publishVirtualMicrophone(wrapping: loopback) else { throw Failure.couldNotPublish }
+        return Target(microphone: published, feedUID: loopback.uid)
+    }
 
     /// What the user has to do in the other app once this is on.
     static func instructions(deviceName: String) -> String {
-        "FaceTime uses it automatically. In Teams, WhatsApp, Zoom, Slack… pick “\(deviceName)” (or “Same as system”) as the microphone."
+        "In Teams, Zoom, Slack… pick “\(deviceName)” (or “Same as system”) as the microphone. WhatsApp does not list it."
     }
 
     /// Routes the changed voice into the loopback driver, publishes the NotchOrbit
     /// Microphone device around it, makes that the system microphone and keeps the
     /// engine running.
     static func enable() throws {
-        guard let loopback = AudioDevices.loopbackDevice() else { throw Failure.noLoopbackDevice }
         let store = SettingsStore.shared
         var mic = store.settings.stats.mic
         let inputs = AudioDevices.inputs()
         let currentDefault = AudioDevices.defaultDevice(input: true).flatMap { id in inputs.first { $0.id == id } }
         guard let realMic = VoiceChanger.realMicrophone(settings: mic, inputs: inputs) else { throw Failure.noMicrophone }
-        guard let published = AudioDevices.publishVirtualMicrophone(wrapping: loopback) else { throw Failure.couldNotPublish }
+        let target = try target()
+        let published = target.microphone
         if let currentDefault, !AudioDevices.isLoopback(currentDefault) { mic.restoreInputDeviceUID = currentDefault.uid }
         if mic.restoreInputDeviceUID == nil { mic.restoreInputDeviceUID = realMic.uid }
         if currentDefault?.id != published.id {
             guard AudioDevices.setDefaultDevice(published.id, input: true) else { throw Failure.couldNotSwitch }
         }
-        mic.outputDeviceUID = loopback.uid
-        mic.playthrough = true
+        mic.outputDeviceUID = target.feedUID
         mic.useAsMicrophone = true
         mic.loopbackWasUsed = true
         store.settings.stats.mic = mic
@@ -1148,29 +1892,31 @@ enum VirtualMicrophone {
         mic.useAsMicrophone = false
         mic.playthrough = false
         mic.restoreInputDeviceUID = nil
-        if mic.outputDeviceUID.map({ uid in AudioDevices.outputs().first { $0.uid == uid }.map(AudioDevices.isLoopback) ?? false }) ?? false {
+        if mic.outputDeviceUID.map({ uid in uid == AudioDevices.driverFeedUID || AudioDevices.outputs().first { $0.uid == uid }.map(AudioDevices.isLoopback) ?? false }) ?? false {
             mic.outputDeviceUID = nil
         }
         store.settings.stats.mic = mic
     }
 
     /// If macOS (or the user) moved the system input off the loopback device while the
-    /// feature is on, remember the new real mic and put the loopback device back.
-    static func reassertIfNeeded() {
-        guard isOn, let loopback = AudioDevices.loopbackDevice(),
-              let published = AudioDevices.publishVirtualMicrophone(wrapping: loopback) else { return }
+    /// feature is on, put the loopback device back. Returns the UID of the real
+    /// microphone the input had moved to, for the caller to remember (on the main
+    /// thread). Only talks to CoreAudio, so it can run off the main thread.
+    static func reassert() -> String? {
+        guard let published = (try? target())?.microphone else { return nil }
         let inputs = AudioDevices.inputs()
         guard let current = AudioDevices.defaultDevice(input: true).flatMap({ id in inputs.first { $0.id == id } }),
-              current.id != published.id else { return }
-        let store = SettingsStore.shared
-        if !AudioDevices.isLoopback(current) { store.settings.stats.mic.restoreInputDeviceUID = current.uid }
+              current.id != published.id else { return nil }
         AudioDevices.setDefaultDevice(published.id, input: true)
         debugLog("[debug] virtual microphone: system input moved to", current.name, "→ back to", published.name)
+        return AudioDevices.isLoopback(current) ? nil : current.uid
     }
 
     /// At launch: if the feature was left on, make the loopback device the system mic
     /// again and start listening, so calls work without opening the panel.
     static func resumeAtLaunch() {
+        // A mute left on would make the next call silent with nothing on screen to say why.
+        if SettingsStore.shared.settings.stats.mic.muted { SettingsStore.shared.settings.stats.mic.muted = false }
         let mic = SettingsStore.shared.settings.stats.mic
         if mic.useAsMicrophone {
             do { try enable() } catch {
@@ -1180,7 +1926,7 @@ enum VirtualMicrophone {
             }
         } else if mic.loopbackWasUsed {
             // Not in use, but it has been: never leave the system mic on a loopback device
-            // (a crash while it was on), and don't leave a silent NotchOrbit Microphone in
+            // (a crash while it was on), and don't leave a silent Notch Orbit Mic in
             // other apps' pickers. Anyone who never used the feature skips this, so the
             // audio HAL isn't loaded at launch.
             restoreDefaultInput(mic)

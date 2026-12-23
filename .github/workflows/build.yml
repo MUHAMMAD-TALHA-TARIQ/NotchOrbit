@@ -7,13 +7,15 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Swift version
         run: swift --version
       - name: Debug build
         run: swift build -c debug
+      - name: Unit tests
+        run: swift test
       - name: Release app bundle
         run: ./build.sh release
       - name: Check the bundle

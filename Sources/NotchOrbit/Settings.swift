@@ -185,7 +185,8 @@ enum CameraShape: String, Codable, CaseIterable, Identifiable {
 
 /// Voice effect applied to the microphone in the panel's Mic tab.
 enum VoiceEffect: String, Codable, CaseIterable, Identifiable {
-    case normal, deep, chipmunk, robot, echo, cathedral, radio, alien, monster, underwater
+    case normal, deep, chipmunk, robot, echo, cathedral, radio, alien, monster, underwater,
+         telephone, megaphone, stadium, ghost, villain
 
     var id: String { rawValue }
 
@@ -201,6 +202,11 @@ enum VoiceEffect: String, Codable, CaseIterable, Identifiable {
         case .alien:      return "Alien"
         case .monster:    return "Monster"
         case .underwater: return "Underwater"
+        case .telephone:  return "Telephone"
+        case .megaphone:  return "Megaphone"
+        case .stadium:    return "Stadium"
+        case .ghost:      return "Ghost"
+        case .villain:    return "Villain"
         }
     }
 
@@ -217,6 +223,11 @@ enum VoiceEffect: String, Codable, CaseIterable, Identifiable {
         case .alien:      return "sparkles"
         case .monster:    return "flame.fill"
         case .underwater: return "drop.fill"
+        case .telephone:  return "phone.fill"
+        case .megaphone:  return "megaphone.fill"
+        case .stadium:    return "sportscourt.fill"
+        case .ghost:      return "moon.stars.fill"
+        case .villain:    return "theatermasks.fill"
         }
     }
 
@@ -233,6 +244,11 @@ enum VoiceEffect: String, Codable, CaseIterable, Identifiable {
         case .alien:      return "Pitched up with warbling chatter."
         case .monster:    return "Very low, growly and slightly broken."
         case .underwater: return "Muffled and lower, with a wash of room."
+        case .telephone:  return "Thin and narrow, like a phone line."
+        case .megaphone:  return "Harsh and honky, with a short slap of echo."
+        case .stadium:    return "An announcer's echo in a very big hall."
+        case .ghost:      return "Lower and distant, with long trailing echoes."
+        case .villain:    return "Low, gritty and in a large chamber."
         }
     }
 }
@@ -240,6 +256,9 @@ enum VoiceEffect: String, Codable, CaseIterable, Identifiable {
 /// The panel's Mic tab: effect, fine-tuning, playthrough and device choices.
 struct MicSettings: Codable, Equatable {
     var effect: VoiceEffect = .normal
+    /// Bundle identifiers of apps whose sound is put through the effects along with the
+    /// voice (a video in a browser, music, a game).
+    var convertedApps: [String] = []
     /// Extra pitch shift on top of the effect, in semitones.
     var pitch: Double = 0
     /// How strongly the effect is applied, 0–100 %.
@@ -266,10 +285,23 @@ struct MicSettings: Codable, Equatable {
     /// Capture through Apple's voice-processing unit: cancels what the speakers play (the
     /// other side of a call) from the mic signal. Uses the system default microphone.
     var echoCancellation = true
+    /// Send silence instead of the voice (the chain keeps running). Cleared at launch.
+    var muted = false
+    /// Cut the background noise between words.
+    var noiseGate = false
+    /// Make the voice 6 dB louder, with a limiter so it can't clip.
+    var boost = false
+    /// Folder of sounds, music and videos the Mic tab lists for playing into the voice.
+    var mediaFolder: String?
+    /// How loud those are played, 0–100 %.
+    var mediaVolume: Double = 80
+
+    var dynamics: VoiceDynamics.Settings { .init(muted: muted, gate: noiseGate, boost: boost) }
 
     static let pitchRange: ClosedRange<Double> = -12...12
     static let amountRange: ClosedRange<Double> = 0...100
     static let volumeRange: ClosedRange<Double> = 0...100
+    static let mediaVolumeRange: ClosedRange<Double> = 0...100
 }
 
 /// Quality profile of the face server's per-frame pipeline (detector size and inference width).
@@ -337,14 +369,123 @@ struct FaceSettings: Codable, Equatable {
     var cameraFallback: FaceCameraFallback = .hold
     /// Keep the session running after the panel closes (only while the virtual camera is on).
     var stayOn = false
+    /// Swap the face during a session. Off, with the 3D background on, a session shows
+    /// the person's own face in front of the set: no identity, no consent and no badge.
+    var swap = true
+    /// Replace the room behind the person with a 3D set. NotchOrbit draws it into the
+    /// frame before the frame goes to the server, so the output, photos and the virtual
+    /// camera all show it.
+    var backdrop = false
+    /// Which of the built-in sets to show.
+    var backdropScene: BackdropScene = .studio
+    /// The 3D models the person imported, in the order they were added.
+    var customBackdrops: [CustomBackdrop] = []
+    /// The id of the imported model to show in place of `backdropScene`, if any.
+    var backdropCustom: String?
 
     /// The session may outlive the panel.
     var runsInBackground: Bool { stayOn && virtualCamera }
 }
 
+/// Something the expanded panel can hold: a tab with its own content, or a button in
+/// the tab row. Which ones are in the panel is the user's choice (Settings › Widgets).
+enum PanelWidget: String, Codable, CaseIterable, Identifiable {
+    case stats, weather, mic, camera, clock, timer, notes, clipboard, radar, colors, screenshot, record, keepAwake
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .stats:      return "System Stats"
+        case .weather:    return "Weather"
+        case .mic:        return "Microphone"
+        case .camera:     return "Camera"
+        case .clock:      return "Clock & Calendar"
+        case .timer:      return "Timer"
+        case .notes:      return "Notes"
+        case .clipboard:  return "Clipboard History"
+        case .screenshot: return "Screenshot"
+        case .record:     return "Screen Recording"
+        case .keepAwake:  return "Keep Awake"
+        case .radar:      return "Radar"
+        case .colors:     return "Colour Picker"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .stats:      return "Graph of the chosen reading with all readings above it, including live network speed."
+        case .weather:    return "Current conditions and forecast. Shows while Weather is switched on."
+        case .mic:        return "Voice effects, playthrough and recording."
+        case .camera:     return "Webcam preview, photos and Face Transform."
+        case .clock:      return "The time, today's date and this month's calendar."
+        case .timer:      return "A countdown that keeps running with the panel closed and chimes when it ends."
+        case .notes:      return "A scratchpad that saves itself as you type."
+        case .clipboard:  return "The last 20 pieces of copied text; click one to copy it again. Kept in memory only."
+        case .screenshot: return "A button that saves a picture of the screen."
+        case .record:     return "A button that records the screen."
+        case .keepAwake:  return "A button that stops the display going to sleep while it is on."
+        case .colors:     return "An eyedropper for any colour on screen, with its hex, RGB and HSL to copy and your recent swatches."
+        case .radar:      return "A radar dial of what is around: Bluetooth devices, Wi-Fi networks and devices on your network. Scans only while its tab is open."
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .stats:      return "chart.xyaxis.line"
+        case .weather:    return "cloud.sun.fill"
+        case .mic:        return "mic.fill"
+        case .camera:     return "video.fill"
+        case .clock:      return "clock.fill"
+        case .timer:      return "timer"
+        case .notes:      return "note.text"
+        case .clipboard:  return "doc.on.clipboard"
+        case .screenshot: return "camera.viewfinder"
+        case .record:     return "record.circle"
+        case .keepAwake:  return "cup.and.saucer.fill"
+        case .radar:      return "dot.radiowaves.left.and.right"
+        case .colors:     return "eyedropper"
+        }
+    }
+
+    /// A tab with content of its own, as opposed to a one-click button.
+    var isTab: Bool { self != .screenshot && self != .record && self != .keepAwake }
+
+    /// In the panel until removed. The rest are there to be added.
+    static let defaults: [PanelWidget] = [.stats, .weather, .mic, .camera, .screenshot, .record]
+}
+
+/// Stores the widget list by name and, when reading it back, skips names this version
+/// does not have (a widget that was removed from the app) instead of failing, which
+/// would reset every setting.
+@propertyWrapper
+struct KnownWidgets: Codable, Equatable {
+    var wrappedValue: [PanelWidget]
+
+    init(wrappedValue: [PanelWidget]) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        var known: [PanelWidget] = []
+        for name in try decoder.singleValueContainer().decode([String].self) {
+            if let widget = PanelWidget(rawValue: name), !known.contains(widget) { known.append(widget) }
+        }
+        wrappedValue = known
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(wrappedValue)
+    }
+}
+
 /// Live system-stats mode: left circle = gauge, right circle = hot/cold emoji.
 struct StatsSettings: Codable, Equatable {
     var enabled = false
+    /// Widgets in the expanded panel, in the order they sit in its tab row (the user's
+    /// order: drag them in Settings › Widgets). The first tab is the one the panel opens on.
+    @KnownWidgets var widgets: [PanelWidget] = PanelWidget.defaults
     var metric: StatMetric = .cpu
     /// Threshold per metric (keyed by `StatMetric.rawValue`); missing = metric default.
     var thresholds: [String: Double] = [:]
@@ -377,6 +518,34 @@ struct StatsSettings: Codable, Equatable {
     }
 
     static let burstDurationRange: ClosedRange<Double> = 3...20
+
+    func hasWidget(_ widget: PanelWidget) -> Bool { widgets.contains(widget) }
+
+    /// Widgets that can still be added.
+    var availableWidgets: [PanelWidget] { PanelWidget.allCases.filter { !widgets.contains($0) } }
+
+    /// The panel always keeps one tab, so the last one can't be removed.
+    func canRemoveWidget(_ widget: PanelWidget) -> Bool {
+        guard widgets.contains(widget) else { return false }
+        return !widget.isTab || widgets.filter(\.isTab).count > 1
+    }
+
+    mutating func addWidget(_ widget: PanelWidget) {
+        guard !widgets.contains(widget) else { return }
+        widgets.append(widget)
+    }
+
+    /// Moves a widget so it sits where `target` is now (dragging one row onto another).
+    mutating func moveWidget(_ widget: PanelWidget, onto target: PanelWidget) {
+        guard widget != target, let from = widgets.firstIndex(of: widget), let to = widgets.firstIndex(of: target) else { return }
+        widgets.remove(at: from)
+        widgets.insert(widget, at: to)
+    }
+
+    mutating func removeWidget(_ widget: PanelWidget) {
+        guard canRemoveWidget(widget) else { return }
+        widgets.removeAll { $0 == widget }
+    }
 
     func threshold(for metric: StatMetric) -> Double {
         thresholds[metric.rawValue] ?? metric.defaultThreshold
@@ -572,7 +741,7 @@ final class SettingsStore: ObservableObject {
 
     /// Decodes stored JSON on top of the current defaults, so settings saved by
     /// an older version (missing newer keys) still load instead of being reset.
-    private static func decodeLenient(_ data: Data) -> AppSettings? {
+    static func decodeLenient(_ data: Data) -> AppSettings? {
         guard let stored = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let defaultsData = try? JSONEncoder().encode(AppSettings()),
               let defaults = try? JSONSerialization.jsonObject(with: defaultsData) as? [String: Any],

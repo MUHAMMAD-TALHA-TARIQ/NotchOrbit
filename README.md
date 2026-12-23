@@ -8,11 +8,12 @@
 A tiny macOS menu-bar app that dresses up the MacBook notch. It puts circles on either
 side of the notch (plain, live system-stat gauges, or the weather), reshapes the notch
 with a black overlay, gives notch-less displays a Dynamic Island, and expands into a
-panel with system graphs, a weather scene, a voice changer and a webcam tab with an
-optional, consent-gated face swap. It can also send a ripple across the whole screen
-that bends what is on it, on a shortcut, an AirDrop, a lock or the beat of your music.
+panel with system graphs, a weather scene, a voice changer, widgets you choose and a
+webcam tab with an optional, consent-gated face swap and 3D background. It can also send
+a ripple across the whole screen that bends what is on it, on a shortcut, an AirDrop, a
+lock or the beat of your music.
 
-Version 3.0.0 · macOS 13 or later · Apple silicon and Intel · no third-party dependencies
+Version 3.1.0 · macOS 13 or later · Apple silicon and Intel · no third-party dependencies
 
 ![sample](Assets/sample.gif)
 
@@ -38,12 +39,13 @@ Version 3.0.0 · macOS 13 or later · Apple silicon and Intel · no third-party 
 | **Dynamic Island** | Displays without a notch get a virtual island, floating as a pill or hanging from the top edge. |
 | **System stats** | The left circle becomes a ring gauge for CPU, memory, GPU, disk, battery or app count; the right one shows an animated 🔥 / ❄️ against your threshold. Click the gauge for the panel. |
 | **Weather** | Current conditions and temperature in the right circle (Open-Meteo, no account), a full-screen weather animation on click, and a Weather tab with an hourly curve. |
-| **Voice changer** | Ten effects, pitch and amount, playthrough, recording, and **Use as Mic**: the changed voice becomes a system microphone for FaceTime, Teams, Zoom and others, with echo cancellation. |
+| **Voice changer** | Fifteen effects, pitch and amount, mute, noise gate and boost, playthrough, recording, and **Use as Mic**: the changed voice becomes a system microphone for FaceTime, Teams, Zoom and others, with echo cancellation. |
 | **Camera tab** | Live webcam preview in five outlines, photo shutter, microphone level meter. |
-| **Face Transform** | Optional. Shows you as an enrolled, consenting face using a local server; input and output feeds side by side, enrolment, and a virtual camera for calls. Every transformed frame is labelled AI TRANSFORMED. |
+| **Face Transform** | Optional. Shows you as an enrolled, consenting face using a local server; input and output feeds side by side, enrolment, and a virtual camera for calls. Every transformed frame is labelled AI TRANSFORMED. A 3D background can replace your room, with the face swap or without it: a built-in set, or your own `.usdz` model. |
+| **Widgets** | Choose and order what the panel holds under Settings › Widgets: clock and calendar, timer, notes, clipboard history, keep awake, a radar of nearby devices and a colour picker, beside the built-in tabs. Maximize the panel to reach every settings page inside the notch. |
 | **Capture** | Screenshot and screen-recording buttons that leave NotchOrbit's own overlay out. |
 | **Screen Ripple** | Optional. A shockwave that bends the screen, set off by a shortcut, an AirDrop arriving or the Mac locking and unlocking (it draws over the lock screen too), and four effects that follow the beat of whatever is playing: liquid glass rings, soap bubbles, rain on water and an aurora glow. |
-| **Lightweight** | A 3.7 MB universal app, menu-bar only, optional launch at login. Features that cost memory or CPU only do so while they are on. |
+| **Lightweight** | A 4.9 MB universal app, menu-bar only, optional launch at login. Features that cost memory or CPU only do so while they are on. |
 
 The full description of every feature is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -140,6 +142,10 @@ bundled and nothing leaves your Mac. In short:
 2. In NotchOrbit open Settings › Camera & Face Swap, switch on **Face swap in the Camera
    tab** and choose the server's folder.
 3. Open the Camera tab, pick or enroll a face, and press **Transform**.
+
+**Replace my room with a 3D set** draws a set behind you during a session: a built-in
+one or your own `.usdz` model. With **Swap my face** off it runs alone, as a virtual
+background with your own face and no badge.
 
 The complete setup, the options, the wire protocol and the rules for using it are in
 [docs/FACE_TRANSFORM.md](docs/FACE_TRANSFORM.md).

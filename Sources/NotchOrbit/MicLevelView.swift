@@ -4,12 +4,11 @@ import AVFoundation
 /// Vertical microphone level meter shown beside the camera preview. Taps the
 /// default input through AVAudioEngine while `start()`ed and draws a segmented
 /// bar (green → yellow → red) with a peak-hold marker. Not flipped: y grows upward.
-final class MicLevelView: NSView {
+final class MicLevelView: PanelCanvasView {
     private enum State: Equatable { case idle, running, message(String) }
 
     private let engine = AVAudioEngine()
     private var wantsRunning = false
-    private var tapInstalled = false
     private var state: State = .idle { didSet { if state != oldValue { needsDisplay = true } } }
 
     /// Smoothed level and held peak, both 0…1 on a −60…0 dBFS scale.
@@ -60,10 +59,10 @@ final class MicLevelView: NSView {
     func stop() {
         guard wantsRunning else { return }
         wantsRunning = false
-        if engine.isRunning { engine.stop() }
-        if tapInstalled {
+        let engine = self.engine
+        Self.audioQueue.async {
+            if engine.isRunning { engine.stop() }
             engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
         }
         level = 0
         peak = 0
@@ -71,14 +70,34 @@ final class MicLevelView: NSView {
         toolTip = "Microphone level"
     }
 
+    /// Bringing the input node up and starting the engine block for a few hundred
+    /// milliseconds (longer with a Bluetooth headset), so they run here, not on the main
+    /// thread. Serial, and shared by all meters, so a stop always follows its start.
+    private static let audioQueue = DispatchQueue(label: "NotchOrbit.micLevel", qos: .userInitiated)
+
     private func startEngine() {
+        let engine = self.engine
+        Self.audioQueue.async { [weak self] in
+            let failure = self?.startEngine(engine)
+            DispatchQueue.main.async {
+                guard let self, self.wantsRunning else { return }
+                if let failure {
+                    self.fail(failure)
+                } else {
+                    self.state = .running
+                    self.toolTip = "Microphone level"
+                }
+            }
+        }
+    }
+
+    /// Audio queue. Returns why the meter couldn't start, or nil when it is running.
+    private func startEngine(_ engine: AVAudioEngine) -> String? {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            fail("No microphone found on this Mac.")
-            return
-        }
-        if !tapInstalled {
+        guard format.sampleRate > 0, format.channelCount > 0 else { return "No microphone found on this Mac." }
+        input.removeTap(onBus: 0)
+        do {
             // The tap fires ~47 times a second at 48 kHz; the meter is redrawn at most 30
             // times a second from the buffers accumulated in between.
             var sumSquares: Float = 0, count = 0, peak: Float = 0
@@ -102,15 +121,14 @@ final class MicLevelView: NSView {
                 sumSquares = 0; count = 0; peak = 0
                 DispatchQueue.main.async { self.ingest(rms: rms, peak: maxAbs) }
             }
-            tapInstalled = true
         }
         do {
             engine.prepare()
             try engine.start()
-            state = .running
-            toolTip = "Microphone level"
+            return nil
         } catch {
-            fail("Microphone unavailable: \(error.localizedDescription)")
+            input.removeTap(onBus: 0)
+            return "Microphone unavailable: \(error.localizedDescription)"
         }
     }
 

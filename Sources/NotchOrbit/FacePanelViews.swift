@@ -115,7 +115,7 @@ final class FaceOutputView: NSView {
     private let status = NSTextField(wrappingLabelWithString: "")
     private weak var card: NSView?
 
-    static let idleMessage = "The transformed feed shows here. Choose a face and press Transform."
+    static let idleMessage = "The output feed shows here. Press Transform, or Start Background, to begin."
 
     var shape: CameraShape = .rounded {
         didSet { if shape != oldValue { needsLayout = true } }
@@ -288,7 +288,7 @@ final class FaceControlBar: NSView {
         enrollButton.set(title: "Enroll Face", symbol: "person.crop.circle.badge.plus", tint: nil)
         enrollButton.toolTip = "Add a new face from photos or clips"
         moreButton.set(title: "", symbol: "ellipsis", tint: nil)
-        moreButton.toolTip = "Virtual camera and more"
+        moreButton.toolTip = "Face swap, 3D background, virtual camera and more"
         faceButton.toolTip = "Choose the face to appear as"
         status.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         status.textColor = NSColor.white.withAlphaComponent(0.6)
@@ -305,13 +305,40 @@ final class FaceControlBar: NSView {
         let height = min(bounds.height, PanelPillButton.height)
         let y = (bounds.height - height) / 2
         var x: CGFloat = 0
-        for (button, limit) in [(transformButton, 110), (faceButton, 130), (enrollButton, 110), (moreButton, 34)] as [(PanelPillButton, CGFloat)] {
+        for (button, limit) in [(transformButton, 140), (faceButton, 130), (enrollButton, 110), (moreButton, 34)] as [(PanelPillButton, CGFloat)] {
             let width = button.fittingWidth(max: limit)
             button.frame = CGRect(x: x, y: y, width: width, height: height)
             x += width + 6
         }
         let textHeight = status.fittingSize.height
         status.frame = CGRect(x: x + 2, y: (bounds.height - textHeight) / 2, width: max(0, bounds.width - x - 2), height: textHeight)
+    }
+
+    // MARK: Wording
+
+    /// What the start button offers for the two switches.
+    static func startButton(for mode: FaceTransform.SessionMode?) -> (title: String, symbol: String, tip: String) {
+        switch mode {
+        case .face?:
+            return ("Transform", "theatermasks.fill", "Appear as the chosen face")
+        case .background?:
+            return ("Start Background", "cube.transparent", "Show the 3D set behind you, with your own face")
+        case nil:
+            return ("Transform", "theatermasks.fill", "Switch on Face Swap or 3D Background in the ⋯ menu first")
+        }
+    }
+
+    /// What a live session is doing, for the status text.
+    static func liveStatus(mode: FaceTransform.SessionMode?, transformed: Bool) -> String {
+        if mode == .background { return "background only" }
+        return transformed ? "transforming" : "no face"
+    }
+
+    /// What switching the face swap means for the next session.
+    static func swapToast(on: Bool, backdrop: Bool) -> String {
+        if on { return "Face swap on: a session swaps your face once you confirm it, and labels every frame AI TRANSFORMED." }
+        return backdrop ? "Face swap off: a session shows your own face in front of the 3D set, with no badge."
+                        : "Face swap off. Switch on 3D Background to run a session without it."
     }
 
     // MARK: Lifecycle
@@ -329,6 +356,12 @@ final class FaceControlBar: NSView {
                     .store(in: &subscriptions)
                 face.$virtualCamera.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.sync() }
                     .store(in: &subscriptions)
+                face.$sessionMode.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.sync() }
+                    .store(in: &subscriptions)
+                face.consentNeeded.receive(on: DispatchQueue.main).sink { [weak self] in
+                    guard let self, self.active else { return }
+                    self.consentWanted()
+                }.store(in: &subscriptions)
                 face.notices.receive(on: DispatchQueue.main).sink { [weak self] message in
                     guard let self, self.active else { return }
                     self.onToast?(message, 4)
@@ -358,7 +391,9 @@ final class FaceControlBar: NSView {
             output?.message = face.serverState == .ready ? "Starting…" : "Starting the face server…\nThe first start takes up to 20 s."
             setFeed(live: false)
         case .live:
-            if !feedAttached {
+            if !feedAttached, face.sessionMode == .background {
+                onToast?("Your room is replaced by the “\(settings.backdropChoice.title)” set. Your own face is shown, with no badge.", 4)
+            } else if !feedAttached {
                 let name = face.activeIdentityName ?? settings.identityName ?? "the chosen face"
                 onToast?("You now appear as “\(name)”. Every transformed frame is labelled AI TRANSFORMED.", 4)
             }
@@ -396,16 +431,21 @@ final class FaceControlBar: NSView {
         switch state {
         case .live, .connecting:
             transformButton.set(title: "Stop", symbol: "stop.fill", tint: Self.liveColor)
-            transformButton.toolTip = "Stop the transformation"
+            transformButton.toolTip = face.sessionMode == .background ? "Stop the 3D background" : "Stop the transformation"
+            transformButton.isEnabled = true
         default:
-            transformButton.set(title: "Transform", symbol: "theatermasks.fill", tint: nil)
-            transformButton.toolTip = "Appear as the chosen face"
+            let mode = FaceTransform.mode(for: settings)
+            let button = Self.startButton(for: mode)
+            transformButton.set(title: button.title, symbol: button.symbol, tint: nil)
+            transformButton.toolTip = button.tip
+            transformButton.isEnabled = mode != nil
         }
+        transformButton.alphaValue = transformButton.isEnabled ? 1 : 0.45
         let name = (state == .live ? face.activeIdentityName : nil) ?? settings.identityName
         faceButton.set(title: (name ?? "Choose Face") + " ▾", symbol: "person.crop.circle", tint: nil)
         switch state {
         case .live:
-            var parts = ["\(Int(face.stats.fps.rounded())) fps", face.stats.transformed ? "transforming" : "no face"]
+            var parts = ["\(Int(face.stats.fps.rounded())) fps", Self.liveStatus(mode: face.sessionMode, transformed: face.stats.transformed)]
             if face.virtualCamera.active { parts.append("on virtual camera") }
             status.stringValue = parts.joined(separator: " · ")
         case .connecting:
@@ -420,14 +460,39 @@ final class FaceControlBar: NSView {
 
     @objc private func transformPressed() {
         if face.sessionState.isActive {
+            let background = face.sessionMode == .background
             face.stop()
-            onToast?("Transformation off", 2.6)
+            onToast?(background ? "3D background session stopped" : "Transformation off", 2.6)
         } else if output?.isShowingCard == true {
             output?.dismissCard()
-        } else if settings.identityID == nil {
+        } else {
+            switch FaceTransform.mode(for: settings) {
+            case .background?:
+                face.startBackground()        // no face is changed, so there is nothing to consent to
+            case .face?:
+                beginFaceSession()
+            case nil:
+                break                         // the button is disabled; see `sync()`
+            }
+        }
+    }
+
+    /// A face session starts with a chosen face and the person on camera agreeing.
+    private func beginFaceSession() {
+        if settings.identityID == nil {
             startAfterChoosing = true
             onToast?("Choose the face to appear as, or enroll one", 2.6)
             showFaceMenu()
+        } else {
+            showConsent()
+        }
+    }
+
+    /// The face swap was switched on during a background session, which has ended.
+    private func consentWanted() {
+        guard !face.sessionState.isActive else { return }
+        if settings.identityID == nil {
+            onToast?("Face swap on. Choose the face to appear as, then press Transform.", 4)
         } else {
             showConsent()
         }
@@ -504,6 +569,12 @@ final class FaceControlBar: NSView {
     // MARK: More
 
     @objc private func showMoreMenu() {
+        makeMoreMenu().popUp(positioning: nil, at: CGPoint(x: moreButton.frame.minX, y: moreButton.frame.maxY + 4), in: self)
+    }
+
+    /// The ⋯ menu: where the output goes, the 3D background, and the ways to the web
+    /// app and Settings.
+    func makeMoreMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         let camera = face.virtualCamera
@@ -513,9 +584,45 @@ final class FaceControlBar: NSView {
         menu.addItem(item("Keep Running After the Panel Closes", #selector(toggleStayOn), on: settings.stayOn,
                           enabled: settings.virtualCamera))
         menu.addItem(.separator())
+        menu.addItem(item("Face Swap", #selector(toggleSwap), on: settings.swap))
+        menu.addItem(item("3D Background", #selector(toggleBackdrop), on: settings.backdrop))
+        let sets = NSMenuItem(title: "Set", action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        choices.autoenablesItems = false
+        let chosen = settings.backdropTag
+        for scene in BackdropScene.allCases {
+            choices.addItem(item(scene.title, #selector(chooseBackdrop(_:)), on: scene.rawValue == chosen, object: scene.rawValue))
+        }
+        if !settings.customBackdrops.isEmpty {
+            choices.addItem(.separator())
+            for model in settings.customBackdrops {
+                choices.addItem(item(model.name, #selector(chooseBackdrop(_:)), on: model.id == chosen, object: model.id))
+            }
+        }
+        sets.submenu = choices
+        menu.addItem(sets)
+        menu.addItem(.separator())
         menu.addItem(item("Manage Faces in the Web App…", #selector(openWebApp)))
         menu.addItem(item("Camera & Face Swap Settings…", #selector(openSettings)))
-        menu.popUp(positioning: nil, at: CGPoint(x: moreButton.frame.minX, y: moreButton.frame.maxY + 4), in: self)
+        return menu
+    }
+
+    @objc private func toggleSwap() {
+        let on = !settings.swap
+        SettingsStore.shared.settings.stats.face.swap = on
+        onToast?(Self.swapToast(on: on, backdrop: settings.backdrop), 5)
+    }
+
+    @objc private func toggleBackdrop() {
+        let on = !settings.backdrop
+        SettingsStore.shared.settings.stats.face.backdrop = on
+        onToast?(on ? "3D background on: your room is replaced by the “\(settings.backdropChoice.title)” set while a session runs."
+                    : "3D background off", on ? 5 : 2.6)
+    }
+
+    @objc private func chooseBackdrop(_ sender: NSMenuItem) {
+        guard let tag = sender.representedObject as? String else { return }
+        SettingsStore.shared.settings.stats.face.chooseBackdrop(tag: tag)
     }
 
     @objc private func toggleVirtualCamera() {

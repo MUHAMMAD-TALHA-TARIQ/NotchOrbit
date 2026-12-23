@@ -117,7 +117,7 @@ final class WeatherPanelView: NSView {
 }
 
 /// The text and chart layer of the Weather tab (transparent; drawn over the scene).
-final class WeatherPanelContentView: NSView {
+final class WeatherPanelContentView: PanelCanvasView {
     var reading: WeatherReading? { didSet { if reading != oldValue { needsDisplay = true } } }
     var status: WeatherService.Status = .idle { didSet { if status != oldValue { needsDisplay = true } } }
     var settings = WeatherSettings() { didSet { if settings != oldValue { needsDisplay = true } } }

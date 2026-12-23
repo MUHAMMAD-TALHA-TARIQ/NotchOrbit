@@ -1,16 +1,106 @@
 import AppKit
 import Combine
 
+/// Where everything in the Mic tab sits for a given size, so the same tab works in the
+/// small panel, the maximized one and anything between. Wider means more effect chips
+/// per row and, once seven buttons fit side by side, one row of buttons instead of two;
+/// the chips then take whatever height is left, between a symbol-only minimum and a
+/// roomy maximum, and spare height is shared out between the sections.
+struct MicLayout: Equatable {
+    static let headerHeight: CGFloat = 24
+    static let gap: CGFloat = 6
+    static let sectionGap: CGFloat = 10
+    static let sliderHeight: CGFloat = 22
+    static let minChipWidth: CGFloat = 84
+    static let minChipHeight: CGFloat = 28
+    static let maxChipHeight: CGFloat = 68
+    /// Chips at least this tall show the effect's name under its symbol.
+    static let titledChipHeight: CGFloat = 40
+    static let minButtonWidth: CGFloat = 100
+    /// The list of sounds under the header: three rows, the rest scrolls.
+    static let mediaHeight: CGFloat = 3 * MediaGrid.rowHeight + 2 * MediaGrid.gap
+    static let maxColumns = 8
+
+    let columns: Int
+    let buttonRows: Int
+    /// One rect per effect, in order.
+    let chips: [CGRect]
+    /// Pitch, effect amount, volume.
+    let sliders: [CGRect]
+    /// One rect per button, in order; the first three are the top row when there are two.
+    let buttons: [CGRect]
+    let meter: CGRect
+    /// The scrollable list of sounds, music and videos.
+    let media: CGRect
+
+    init(size: CGSize, effects: Int, buttons count: Int) {
+        let width = max(size.width, 1)
+        let oneRowWidth = (width - Self.gap * CGFloat(count - 1)) / CGFloat(max(count, 1))
+        buttonRows = oneRowWidth >= Self.minButtonWidth || count < 4 ? 1 : 2
+        let buttonHeight: CGFloat = buttonRows == 1 ? 34 : 30
+        let buttonsHeight = CGFloat(buttonRows) * buttonHeight + CGFloat(buttonRows - 1) * Self.gap
+
+        media = CGRect(x: 0, y: Self.headerHeight + Self.sectionGap, width: width, height: Self.mediaHeight)
+        let gridTop = media.maxY + Self.sectionGap
+        let fixed = gridTop + Self.sectionGap + Self.sliderHeight + Self.sectionGap + buttonsHeight
+        // As many chips per row as fit at a comfortable width; more (narrower ones) if
+        // that many rows wouldn't fit the height even at their smallest.
+        var perRow = max(2, min(Self.maxColumns, Int((width + Self.gap) / (Self.minChipWidth + Self.gap))))
+        func rowsNeeded(_ perRow: Int) -> Int { max(1, (effects + perRow - 1) / perRow) }
+        func fits(_ perRow: Int) -> Bool {
+            let rows = CGFloat(rowsNeeded(perRow))
+            return fixed + rows * Self.minChipHeight + (rows - 1) * Self.gap <= size.height
+        }
+        while perRow < effects, !fits(perRow) { perRow += 1 }
+        columns = perRow
+        let chipRows = rowsNeeded(perRow)
+        let chipGaps = CGFloat(chipRows - 1) * Self.gap
+        let chipHeight = min(Self.maxChipHeight, max(Self.minChipHeight, ((size.height - fixed - chipGaps) / CGFloat(chipRows)).rounded(.down)))
+        let gridHeight = CGFloat(chipRows) * chipHeight + chipGaps
+        // Height the chips didn't take goes into the two gaps around the sliders.
+        let spare = max(0, size.height - fixed - gridHeight)
+        let slidersTop = gridTop + gridHeight + Self.sectionGap + (spare / 2).rounded(.down)
+
+        let chipWidth = (width - Self.gap * CGFloat(columns - 1)) / CGFloat(columns)
+        chips = (0 ..< effects).map { i in
+            CGRect(x: CGFloat(i % perRow) * (chipWidth + Self.gap), y: gridTop + CGFloat(i / perRow) * (chipHeight + Self.gap),
+                   width: chipWidth, height: chipHeight)
+        }
+
+        let sliderWidth = (width - Self.sectionGap * 2) / 3
+        sliders = (0 ..< 3).map { i in
+            CGRect(x: CGFloat(i) * (sliderWidth + Self.sectionGap), y: slidersTop, width: sliderWidth, height: Self.sliderHeight)
+        }
+
+        // Two rows: the three voice switches above the four older buttons.
+        let rows: [Range<Int>] = buttonRows == 1 ? [0 ..< count] : [0 ..< 3, 3 ..< count]
+        var placed: [CGRect] = []
+        for (r, row) in rows.enumerated() {
+            let buttonWidth = (width - Self.gap * CGFloat(row.count - 1)) / CGFloat(max(row.count, 1))
+            let below = CGFloat(rows.count - r)
+            let y = size.height - below * buttonHeight - (below - 1) * Self.gap
+            for i in 0 ..< row.count {
+                placed.append(CGRect(x: CGFloat(i) * (buttonWidth + Self.gap), y: y, width: buttonWidth, height: buttonHeight))
+            }
+        }
+        buttons = placed
+
+        let meterWidth = min(128, (width * 0.28).rounded())
+        meter = CGRect(x: width - meterWidth, y: 6, width: meterWidth, height: Self.headerHeight - 12)
+    }
+}
+
 /// Content of the panel's Mic tab: the microphone in use with a live level meter,
 /// a grid of voice effects, pitch / effect / volume sliders, and buttons for
 /// playthrough, recording and stay-on. Choices go straight into the settings
 /// store; `VoiceChanger.shared` does the audio work. Flipped (y down).
-final class MicPanelView: NSView {
+final class MicPanelView: PanelCanvasView {
     /// Mirrors `StatsSettings.mic`; the panel sets it whenever settings change.
     var settings = MicSettings() {
         didSet {
             guard settings != oldValue else { return }
             syncControls()
+            if settings.mediaFolder != oldValue.mediaFolder, active { reloadMedia() }
             needsDisplay = true
         }
     }
@@ -19,28 +109,27 @@ final class MicPanelView: NSView {
 
     private let changer = VoiceChanger.shared
     private let toast = ToastView(frame: .zero)
+    private let mediaList = MediaListView(frame: .zero)
+    /// The folder the list was last filled from, to skip scans that would change nothing.
+    private var scannedFolder: String?
     private let pitchSlider = PanelSlider(title: "Pitch", range: MicSettings.pitchRange)
     private let amountSlider = PanelSlider(title: "Effect", range: MicSettings.amountRange)
     private let volumeSlider = PanelSlider(title: "Volume", range: MicSettings.volumeRange)
     private var subscriptions = Set<AnyCancellable>()
     private var recTimer: Timer?
     private var active = false
+    /// The size the chips and buttons were last drawn for.
+    private(set) var drawnBodySize = CGSize.zero
 
     /// Smoothed level and held peak, 0…1 on a −60…0 dBFS scale.
     private var level: CGFloat = 0
     private var peak: CGFloat = 0
     private var peakHoldUntil: CFTimeInterval = 0
 
-    private let headerHeight: CGFloat = 24
-    private let chipGap: CGFloat = 6
-    private let chipHeight: CGFloat = 46
-    private let sliderHeight: CGFloat = 22
-    private let buttonHeight: CGFloat = 30
-    private let columns = 5
     private let accent = NSColor(srgbRed: 0.62, green: 0.80, blue: 1.0, alpha: 1)
     private let recordColor = NSColor(srgbRed: 1.0, green: 0.30, blue: 0.30, alpha: 1)
 
-    private enum Button: CaseIterable { case playthrough, record, stayOn, useAsMic }
+    private enum Button: CaseIterable { case mute, noiseGate, boost, playthrough, record, stayOn, useAsMic }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -58,7 +147,15 @@ final class MicPanelView: NSView {
         volumeSlider.format = { "\(Int($0.rounded()))%" }
         volumeSlider.onChange = { v in SettingsStore.shared.settings.stats.mic.volume = v.rounded() }
         for slider in [pitchSlider, amountSlider, volumeSlider] { addSubview(slider) }
+        addSubview(mediaList)
         addSubview(toast)
+        mediaList.onToggle = { [weak self] item in self?.toggle(item) }
+        mediaList.onMessageClick = { [weak self] in
+            guard let self else { return }
+            NotificationCenter.default.post(name: StatsPanelView.openSettingsRequested, object: self)
+        }
+        changer.$nowPlaying.receive(on: DispatchQueue.main).sink { [weak self] url in self?.mediaList.playing = url }
+            .store(in: &subscriptions)
         syncControls()
 
         changer.$state.receive(on: DispatchQueue.main).sink { [weak self] state in
@@ -88,10 +185,13 @@ final class MicPanelView: NSView {
         active = on
         if on {
             changer.onLevel = { [weak self] rms, peak in self?.ingest(rms: rms, peak: peak) }
+            changer.onMediaError = { [weak self] message in self?.toast.show(message, duration: 4) }
             changer.panelOpen = true
+            reloadMedia()
         } else {
             changer.panelOpen = false
             changer.onLevel = nil
+            changer.onMediaError = nil
             toast.hide()
             level = 0
             peak = 0
@@ -104,6 +204,48 @@ final class MicPanelView: NSView {
         amountSlider.value = settings.amount
         volumeSlider.value = settings.volume
         volumeSlider.isDimmed = !settings.playthrough
+    }
+
+    // MARK: Sounds
+
+    /// What the list says when it has nothing to list.
+    static func mediaMessage(folder: String?, count: Int) -> String? {
+        guard let folder else { return "Choose a folder of sounds, music or videos in Settings › Microphone" }
+        return count == 0 ? "No audio or video files in “\(URL(fileURLWithPath: folder).lastPathComponent)”" : nil
+    }
+
+    /// Fills the list from the chosen folder. The folder is read off the main thread
+    /// (it may be large, or on a slow disk) each time the tab opens, so new files show up.
+    private func reloadMedia() {
+        let folder = settings.mediaFolder
+        guard let folder else {
+            scannedFolder = nil
+            mediaList.items = []
+            mediaList.message = Self.mediaMessage(folder: nil, count: 0)
+            return
+        }
+        if scannedFolder != folder { mediaList.items = [] }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let items = MediaLibrary.items(in: URL(fileURLWithPath: folder, isDirectory: true))
+            DispatchQueue.main.async {
+                guard let self, self.settings.mediaFolder == folder else { return }
+                self.scannedFolder = folder
+                self.mediaList.message = Self.mediaMessage(folder: folder, count: items.count)
+                if self.mediaList.items != items { self.mediaList.items = items }
+            }
+        }
+    }
+
+    private func toggle(_ item: MediaItem) {
+        if changer.nowPlaying == item.url {
+            changer.stopMedia()
+            return
+        }
+        changer.playMedia(item.url)
+        guard changer.nowPlaying != nil else { return }
+        if !settings.useAsMicrophone, !settings.playthrough {
+            toast.show("“\(item.name)” is playing into your voice. Turn on Use as Mic to send it to a call, or Play Through to hear it.", duration: 5)
+        }
     }
 
     private func syncRecordingTimer() {
@@ -139,52 +281,29 @@ final class MicPanelView: NSView {
 
     // MARK: Geometry
 
-    private var headerRect: CGRect { CGRect(x: 0, y: 0, width: bounds.width, height: headerHeight) }
-    private var meterRect: CGRect { CGRect(x: bounds.width - 128, y: 6, width: 128, height: headerHeight - 12) }
+    private var grid: MicLayout {
+        MicLayout(size: bounds.size, effects: VoiceEffect.allCases.count, buttons: Button.allCases.count)
+    }
+
+    private var headerRect: CGRect { CGRect(x: 0, y: 0, width: bounds.width, height: MicLayout.headerHeight) }
+    private var meterRect: CGRect { grid.meter }
     /// The microphone name / status in the header; click it to pick a microphone.
-    private var microphoneRect: CGRect { CGRect(x: 0, y: 0, width: meterRect.minX - 10, height: headerHeight) }
+    private var microphoneRect: CGRect { CGRect(x: 0, y: 0, width: meterRect.minX - 10, height: MicLayout.headerHeight) }
 
-    private var gridTop: CGFloat { headerHeight + 10 }
-
-    private func chipRects() -> [(VoiceEffect, CGRect)] {
-        let effects = VoiceEffect.allCases
-        let width = (bounds.width - chipGap * CGFloat(columns - 1)) / CGFloat(columns)
-        return effects.enumerated().map { i, effect in
-            let column = CGFloat(i % columns)
-            let row = CGFloat(i / columns)
-            return (effect, CGRect(x: column * (width + chipGap), y: gridTop + row * (chipHeight + chipGap),
-                                   width: width, height: chipHeight))
-        }
-    }
-
-    private var gridBottom: CGFloat {
-        let rows = CGFloat((VoiceEffect.allCases.count + columns - 1) / columns)
-        return gridTop + rows * chipHeight + (rows - 1) * chipGap
-    }
-
-    private var slidersTop: CGFloat { gridBottom + 10 }
-
-    private var buttonsRect: CGRect {
-        CGRect(x: 0, y: bounds.height - buttonHeight, width: bounds.width, height: buttonHeight)
-    }
+    private func chipRects() -> [(VoiceEffect, CGRect)] { Array(zip(VoiceEffect.allCases, grid.chips)) }
 
     private func buttonRect(_ button: Button) -> CGRect {
-        let all = Button.allCases
-        let gap: CGFloat = 6
-        let width = (bounds.width - gap * CGFloat(all.count - 1)) / CGFloat(all.count)
-        let index = CGFloat(all.firstIndex(of: button) ?? 0)
-        return CGRect(x: index * (width + gap), y: buttonsRect.minY, width: width, height: buttonHeight)
+        guard let index = Button.allCases.firstIndex(of: button) else { return .zero }
+        return grid.buttons[index]
     }
 
     override func layout() {
         super.layout()
-        let gap: CGFloat = 10
-        let width = (bounds.width - gap * 2) / 3
-        for (i, slider) in [pitchSlider, amountSlider, volumeSlider].enumerated() {
-            slider.frame = CGRect(x: CGFloat(i) * (width + gap), y: slidersTop, width: width, height: sliderHeight)
-        }
+        let grid = self.grid
+        for (slider, frame) in zip([pitchSlider, amountSlider, volumeSlider], grid.sliders) { slider.frame = frame }
+        mediaList.frame = grid.media
         let toastSize = toast.fittingSize(maxWidth: bounds.width - 24)
-        toast.frame = CGRect(x: bounds.midX - toastSize.width / 2, y: gridTop + 4,
+        toast.frame = CGRect(x: bounds.midX - toastSize.width / 2, y: grid.media.maxY + 14,
                              width: toastSize.width, height: toastSize.height)
     }
 
@@ -255,10 +374,24 @@ final class MicPanelView: NSView {
 
     private func press(_ button: Button) {
         switch button {
+        case .mute:
+            let on = !settings.muted
+            SettingsStore.shared.settings.stats.mic.muted = on
+            toast.show(on ? "Muted: your voice is off. Sounds and app sound keep playing." : "Unmuted")
+        case .noiseGate:
+            let on = !settings.noiseGate
+            SettingsStore.shared.settings.stats.mic.noiseGate = on
+            if on { toast.show("Noise gate on: background noise between words is cut") }
+        case .boost:
+            let on = !settings.boost
+            SettingsStore.shared.settings.stats.mic.boost = on
+            if on { toast.show("Boost on: your voice is 6 dB louder, limited so it can't clip") }
         case .playthrough:
             let on = !settings.playthrough
             SettingsStore.shared.settings.stats.mic.playthrough = on
-            if on, settings.outputDeviceUID == nil {
+            if on, settings.useAsMicrophone {
+                toast.show("You now hear what the call hears, a moment late. Use headphones so the microphone doesn't pick it up.", duration: 5)
+            } else if on, settings.outputDeviceUID == nil {
                 toast.show("Playing your voice through the speakers — use headphones to avoid feedback")
             }
         case .stayOn:
@@ -303,8 +436,16 @@ final class MicPanelView: NSView {
         guard bounds.width > 100, bounds.height > 100 else { return }
         drawHeader()
         // Level-meter ticks only invalidate the header; skip the rest of the panel then.
+        if Debug.enabled, bounds.size != drawnBodySize, dirtyRect.maxY <= headerRect.maxY {
+            debugLog("[debug] mic tab: only the header was redrawn at", bounds.size, "— the chips and buttons are still drawn for", drawnBodySize)
+        }
         guard dirtyRect.maxY > headerRect.maxY else { return }
+        drawnBodySize = bounds.size
         for (effect, rect) in chipRects() { drawChip(effect, in: rect) }
+        drawButton(.mute, symbol: settings.muted ? "mic.slash.fill" : "mic.fill", title: settings.muted ? "Muted" : "Mute",
+                   on: settings.muted, tint: recordColor)
+        drawButton(.noiseGate, symbol: "waveform.badge.minus", title: "Noise Gate", on: settings.noiseGate, tint: accent)
+        drawButton(.boost, symbol: "speaker.plus.fill", title: "Boost", on: settings.boost, tint: accent)
         drawButton(.playthrough, symbol: settings.playthrough ? "speaker.wave.2.fill" : "speaker.slash.fill",
                    title: "Play Through", on: settings.playthrough, tint: accent)
         drawRecordButton()
@@ -388,10 +529,21 @@ final class MicPanelView: NSView {
             accent.withAlphaComponent(0.8).setStroke()
             background.stroke()
         }
-        PanelDrawing.drawSymbol(effect.symbolName, in: CGRect(x: rect.minX, y: rect.minY + 5, width: rect.width, height: 20),
-                   pointSize: 13, color: isSelected ? accent : NSColor.white.withAlphaComponent(0.75))
-        draw(effect.title, in: CGRect(x: rect.minX, y: rect.maxY - 18, width: rect.width, height: 14),
-             size: 9.5, weight: .semibold, color: NSColor.white.withAlphaComponent(isSelected ? 1 : 0.7), truncating: true)
+        let symbolColor = isSelected ? accent : NSColor.white.withAlphaComponent(0.75)
+        // A short chip (a small panel) only has room for the symbol; a tall one (the
+        // maximized panel) gets a larger symbol and title.
+        guard rect.height >= MicLayout.titledChipHeight else {
+            PanelDrawing.drawSymbol(effect.symbolName, in: rect, pointSize: 12, color: symbolColor)
+            return
+        }
+        let roomy = rect.height >= 58
+        let symbolHeight: CGFloat = roomy ? 26 : 20
+        let titleHeight: CGFloat = roomy ? 16 : 14
+        let top = rect.minY + (rect.height - symbolHeight - titleHeight - 2) / 2
+        PanelDrawing.drawSymbol(effect.symbolName, in: CGRect(x: rect.minX, y: top, width: rect.width, height: symbolHeight),
+                   pointSize: roomy ? 16 : 13, color: symbolColor)
+        draw(effect.title, in: CGRect(x: rect.minX + 2, y: top + symbolHeight + 2, width: rect.width - 4, height: titleHeight),
+             size: roomy ? 11 : 9.5, weight: .semibold, color: NSColor.white.withAlphaComponent(isSelected ? 1 : 0.7), truncating: true)
     }
 
     private func drawButton(_ button: Button, symbol: String, title: String, on: Bool, tint: NSColor) {
@@ -403,6 +555,11 @@ final class MicPanelView: NSView {
         let label = NSAttributedString(string: title, attributes: PanelDrawing.attributes(size: 10.5, weight: .semibold, color: color))
         let symbolWidth: CGFloat = 18
         let total = symbolWidth + 6 + label.size().width
+        guard total <= rect.width - 8 else {
+            // Too narrow for the words: the symbol alone, centred.
+            PanelDrawing.drawSymbol(symbol, in: rect, pointSize: 12, color: on ? tint : color)
+            return
+        }
         let x = rect.midX - total / 2
         PanelDrawing.drawSymbol(symbol, in: CGRect(x: x, y: rect.minY, width: symbolWidth, height: rect.height), pointSize: 12,
                    color: on ? tint : color)
@@ -444,7 +601,7 @@ final class MicPanelView: NSView {
 
 /// Compact slider drawn to match the panel: title on the left, track with a knob,
 /// value on the right. Drag anywhere on the track to set it.
-final class PanelSlider: NSView {
+final class PanelSlider: PanelCanvasView {
     let title: String
     let range: ClosedRange<Double>
     var value: Double = 0 { didSet { needsDisplay = true } }

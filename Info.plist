@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.0.0</string>
+	<string>3.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>7</string>
+	<string>8</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -33,6 +33,10 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>The Radar widget looks for Bluetooth devices around your Mac while its tab is open.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>The Radar widget lists the devices on your network while its tab is open.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>NotchOrbit shows a live preview of your camera in the Camera tab of the stats panel and, when you start Face Transform, sends its frames to the face server running on this Mac.</string>
 	<key>NSHighResolutionCapable</key>

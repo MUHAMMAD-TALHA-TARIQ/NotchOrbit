@@ -10,8 +10,12 @@ import AppKit
 /// (with or without stats mode); clicking it plays a full-screen scene of that
 /// weather and refreshes the forecast.
 ///
+/// The panel's maximize button stretches it into a larger panel with all the settings
+/// below the tab content, and pins it open: while maximized, a click elsewhere no
+/// longer collapses it (the gauge and the button itself still do).
+///
 /// The window is only as large as the overlay needs (see `collapsedHeight` and
-/// `requiredWidth`) and grows to `expandedHeight` while the panel is open.
+/// `requiredWidth`) and grows to `expandedWindowHeight` while the panel is open.
 final class OverlayView: NSView {
     private let notchLayer = CAShapeLayer()
     private let leftCircle = CircleDiscView(frame: .zero)
@@ -27,6 +31,10 @@ final class OverlayView: NSView {
 
     /// Expanded panel below the notch.
     private(set) var isExpanded = false
+    /// The larger, pinned-open panel. Kept across collapsing, so the panel reopens the way it was left.
+    private(set) var isMaximized = false
+    /// The app was brought forward for the maximized panel's settings.
+    private var activatedForPanel = false
     private var last: (settings: AppSettings, rect: CGRect, kind: OverlayKind)?
     private var shapeGeneration = 0
     /// The overlay shape in view coordinates (nil while it is hidden), for hit testing.
@@ -35,9 +43,47 @@ final class OverlayView: NSView {
     private var solidBounds = CGRect.zero
 
     static let panelWidth: CGFloat = 500
+    static let maximizedPanelWidth: CGFloat = 960
+    /// How long the notch takes to open, close, maximize or change height.
+    static let morphDuration: CFTimeInterval = 0.22
+    /// The panel's content fades in during the last part of the opening morph.
+    static let contentFadeDelay: CFTimeInterval = 0.05
+    static let contentFadeDuration: CFTimeInterval = 0.14
+    /// When the window is resized after a closing morph: once the morph has finished.
+    static let settleDelay: TimeInterval = morphDuration + 0.06
+
+    /// What Escape does while the panel has the keyboard.
+    enum EscapeAction: Equatable { case none, restore, collapse }
+
+    static func escapeAction(expanded: Bool, maximized: Bool) -> EscapeAction {
+        guard expanded else { return .none }
+        return maximized ? .restore : .collapse
+    }
+
+    /// Escape steps back one level: maximized → normal → closed.
+    func escapePressed() {
+        switch Self.escapeAction(expanded: isExpanded, maximized: isMaximized) {
+        case .none: break
+        case .restore: setMaximized(false)
+        case .collapse: setExpanded(false)
+        }
+    }
     static let panelCornerRadius: CGFloat = 24
     /// Window height while the panel is expanded: its tallest layout plus the notch.
-    static let expandedHeight: CGFloat = 396
+    static let expandedHeight: CGFloat = 500
+
+    static func panelWidth(maximized: Bool) -> CGFloat { maximized ? maximizedPanelWidth : panelWidth }
+
+    static func expandedHeight(maximized: Bool) -> CGFloat {
+        expandedHeight + (maximized ? StatsPanelView.settingsHeight + StatsPanelView.settingsGap : 0)
+    }
+
+    /// Window height for the expanded panel in its current size.
+    var expandedWindowHeight: CGFloat { Self.expandedHeight(maximized: isMaximized) }
+
+    /// Whether a click that lands outside the panel collapses it: only an open panel
+    /// that isn't maximized (a maximized one is pinned until its button or the gauge is clicked).
+    static func collapsesOnOutsideClick(expanded: Bool, maximized: Bool) -> Bool { expanded && !maximized }
 
     override var isFlipped: Bool { true }
 
@@ -82,13 +128,14 @@ final class OverlayView: NSView {
     }
 
     /// Width the overlay needs: the shape with its ears and extra width, the circles
-    /// (a weather capsule can be about 2.5× the circle size) and the expanded panel.
+    /// (a weather capsule can be about 2.5× the circle size) and the expanded panel at
+    /// its maximized width (the collapsed strip is short, so the spare width costs little).
     static func requiredWidth(settings: AppSettings, rect: CGRect) -> CGFloat {
         let c = settings.circles
         let shape = settings.effectiveShape
         let reach = CGFloat(shape?.extraWidth ?? 0) + CGFloat(shape?.earRadius ?? 0) + CGFloat(c.gap)
             + 2.6 * CGFloat(c.size) + CGFloat(c.attachPadding) + 24
-        return max(rect.width + 2 * reach, panelWidth + 48).rounded(.up)
+        return max(rect.width + 2 * reach, maximizedPanelWidth + 48).rounded(.up)
     }
 
     /// Resizes the window downward, keeping its top edge on the top of the screen.
@@ -111,7 +158,10 @@ final class OverlayView: NSView {
         last = (settings, rect, kind)
         let statsMode = settings.stats.enabled
         let weatherMode = settings.weather.enabled
-        if !statsMode { isExpanded = false }
+        if !statsMode, isExpanded {
+            isExpanded = false
+            syncKeyWindow()
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -151,10 +201,11 @@ final class OverlayView: NSView {
         // Expanded geometry: a wide rounded block hanging from the notch with the panel inside.
         let circlesBottom = (showLeft || showRight) ? y + size : rect.maxY
         let contentTop = max(rect.maxY, circlesBottom) + 10
-        let panelHeight = panel?.preferredHeight ?? StatsPanelView.baseHeight
+        let panelHeight = panel?.preferredHeight
+            ?? StatsPanelView.preferredHeight(tab: .stats, faceEnabled: false, maximized: isMaximized)
         let availableBottom = bounds.height > 100 ? bounds.height - 4 : contentTop + panelHeight
         let expandedBottom = min(availableBottom, contentTop + panelHeight)
-        let halfWidth = max(rect.width / 2 + extraWidth, Self.panelWidth / 2)
+        let halfWidth = max(rect.width / 2 + extraWidth, Self.panelWidth(maximized: isMaximized) / 2)
         let expandedRect = CGRect(x: rect.midX - halfWidth, y: rect.minY, width: 2 * halfWidth, height: expandedBottom - rect.minY)
 
         if let panel {
@@ -250,7 +301,7 @@ final class OverlayView: NSView {
         let morph = CABasicAnimation(keyPath: "path")
         morph.fromValue = localFrom
         morph.toValue = localTarget
-        morph.duration = 0.32
+        morph.duration = Self.morphDuration
         morph.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1.0)
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
@@ -269,32 +320,100 @@ final class OverlayView: NSView {
         isExpanded = expanded
         if Debug.enabled { debugLog("[debug] stats panel", expanded ? "expanded" : "collapsed") }
         if expanded {
-            resizeWindow(height: Self.expandedHeight)
+            resizeWindow(height: expandedWindowHeight)
             let panel = ensurePanel(settings: last.settings)
             panel.show(metric: last.settings.stats.metric)
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = 0; fade.toValue = 1
-            fade.duration = 0.25
-            fade.beginTime = CACurrentMediaTime() + 0.12
+            fade.duration = Self.contentFadeDuration
+            fade.beginTime = CACurrentMediaTime() + Self.contentFadeDelay
             fade.fillMode = .backwards
             panel.layer?.add(fade, forKey: "fade")
         }
+        syncKeyWindow()
         apply(settings: last.settings, rect: last.rect, kind: last.kind, animated: true)
         if !expanded {
             // Shrink the window back once the collapse morph has played out.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay) { [weak self] in
                 guard let self, !self.isExpanded, let last = self.last else { return }
                 self.resizeWindow(height: Self.collapsedHeight(settings: last.settings, rect: last.rect))
             }
         }
     }
 
+    /// Switches the open panel between its normal and its larger, pinned size.
+    func setMaximized(_ maximized: Bool) {
+        guard maximized != isMaximized, isExpanded, let last else { return }
+        isMaximized = maximized
+        let began = CACurrentMediaTime()
+        if Debug.enabled {
+            debugLog("[debug] stats panel", maximized ? "maximized" : "restored")
+            // How long the click blocks the main thread: this call, then the layout and
+            // first drawing that follow it.
+            DispatchQueue.main.async {
+                let call = CACurrentMediaTime() - began
+                DispatchQueue.main.async {
+                    debugLog("[debug] stats panel", maximized ? "maximize" : "restore", "blocked the main thread for",
+                             Int((CACurrentMediaTime() - began) * 1000), "ms (the call and its layout:", Int(call * 1000), "ms)")
+                }
+            }
+        }
+        if maximized { resizeWindow(height: expandedWindowHeight) }
+        panel?.isMaximized = maximized
+        syncKeyWindow()
+        apply(settings: last.settings, rect: last.rect, kind: last.kind, animated: true)
+        if !maximized {
+            // Shrink the window back once the morph has played out.
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.settleDelay) { [weak self] in
+                guard let self, self.isExpanded, !self.isMaximized else { return }
+                self.resizeWindow(height: self.expandedWindowHeight)
+            }
+        }
+    }
+
+    /// What the open panel needs from the window: `key` to take typing, `active` to also
+    /// bring the app forward. The settings in a maximized panel have text fields and
+    /// menus, which need both; the Notes tab needs only the keyboard, so the app you
+    /// were in stays in front. Otherwise the overlay never takes focus.
+    static func keyboardFocus(expanded: Bool, maximized: Bool, tabWantsKeyboard: Bool) -> (key: Bool, active: Bool) {
+        (key: expanded && (maximized || tabWantsKeyboard), active: expanded && maximized)
+    }
+
+    private func syncKeyWindow() {
+        guard let window = window as? OverlayWindow else { return }
+        let focus = Self.keyboardFocus(expanded: isExpanded, maximized: isMaximized, tabWantsKeyboard: panel?.wantsKeyboard == true)
+        if focus.active, !activatedForPanel { NSApp.activate(ignoringOtherApps: true) }
+        activatedForPanel = focus.active
+        guard window.allowsKey != focus.key else { return }
+        window.allowsKey = focus.key
+        if Debug.enabled { debugLog("[debug] overlay keyboard:", focus.key, "app brought forward:", focus.active) }
+        if focus.key {
+            window.makeKey()
+        } else if window.isKeyWindow {
+            window.resignKey()
+        }
+    }
+
+    /// "Open Settings" from inside the panel (a Mic or Camera tab message): show them here.
+    @objc private func settingsRequested(_ note: Notification) {
+        guard let view = note.object as? NSView, view.isDescendant(of: self), isExpanded else { return }
+        setMaximized(true)
+    }
+
     private func ensurePanel(settings: AppSettings) -> StatsPanelView {
         if let panel { return panel }
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsRequested(_:)),
+                                               name: StatsPanelView.openSettingsRequested, object: nil)
         let panel = StatsPanelView(frame: .zero)
         panel.isHidden = true
+        panel.isMaximized = isMaximized
+        panel.onToggleMaximize = { [weak self] in
+            guard let self else { return }
+            self.setMaximized(!self.isMaximized)
+        }
         panel.onPreferredHeightChange = { [weak self] in
             guard let self, self.isExpanded, let last = self.last else { return }
+            self.syncKeyWindow()   // the new tab may take typing (Notes)
             self.apply(settings: last.settings, rect: last.rect, kind: last.kind, animated: true)
         }
         panel.settings = settings.stats
@@ -310,6 +429,16 @@ final class OverlayView: NSView {
     func debugExpand(tab: String) {
         setExpanded(true)
         panel?.debugSelectTab(named: tab)
+        if Debug.maximize { setMaximized(true) }
+        // `NOTCHORBIT_DEBUG_MAXIMIZE=cycle`: restore and maximize a few more times, to time them.
+        if ProcessInfo.processInfo.environment["NOTCHORBIT_DEBUG_MAXIMIZE"] == "cycle" {
+            for step in 1...5 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2 * Double(step)) { [weak self] in
+                    guard let self else { return }
+                    self.setMaximized(!self.isMaximized)
+                }
+            }
+        }
     }
 
     // MARK: - Clicks
@@ -348,7 +477,8 @@ final class OverlayView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         if Debug.enabled { debugLog("[debug] overlay mouseDown at", p, "expanded:", isExpanded) }
         if handleClick(at: p) { return }
-        if isExpanded, !(panel?.frame.contains(p) ?? false) { setExpanded(false) }
+        if Self.collapsesOnOutsideClick(expanded: isExpanded, maximized: isMaximized),
+           !(panel?.frame.contains(p) ?? false) { setExpanded(false) }
     }
 
     override func rightMouseDown(with event: NSEvent) {}
@@ -360,7 +490,13 @@ final class OverlayView: NSView {
     func handleGlobalClick(at screenPoint: CGPoint) -> Bool {
         guard let window else { return false }
         if isExpanded {
+            // The click that picks a colour with the eyedropper is not a click away from the panel.
+            if ColorPickerCenter.shared.isSampling { return false }
             // The window takes clicks while expanded, so a global click was outside it.
+            guard Self.collapsesOnOutsideClick(expanded: isExpanded, maximized: isMaximized) else {
+                if Debug.enabled { debugLog("[debug] global click at", screenPoint, "ignored: the panel is maximized") }
+                return false
+            }
             if Debug.enabled { debugLog("[debug] global click at", screenPoint, "collapses the panel") }
             setExpanded(false)
             return false

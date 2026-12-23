@@ -20,6 +20,14 @@ final class OverlayWindow: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
     }
 
-    override var canBecomeKey: Bool { false }
+    /// Only while the maximized panel shows the settings: their text fields need a key window.
+    var allowsKey = false
+
+    override var canBecomeKey: Bool { allowsKey }
+
+    /// Escape, when nothing in the panel wants it.
+    override func cancelOperation(_ sender: Any?) {
+        (contentView as? OverlayView)?.escapePressed()
+    }
     override var canBecomeMain: Bool { false }
 }

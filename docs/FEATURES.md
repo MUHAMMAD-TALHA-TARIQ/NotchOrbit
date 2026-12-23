@@ -27,14 +27,14 @@ Settings…, one sidebar page per feature.
   rounded rectangle, rectangle, square, circle or capsule), a photo shutter and a
   microphone level meter (camera and mic only run while that tab is open; macOS asks for
   permission the first time), a **Mic tab** beside it that turns the microphone into a
-  voice changer: pick one of ten effects (Normal, Deep, Chipmunk, Robot, Echo, Cathedral,
+  voice changer: pick one of fifteen effects (Normal, Deep, Chipmunk, Robot, Echo, Cathedral, Telephone, Megaphone, Stadium, Ghost, Villain,
   Radio, Alien, Monster, Underwater), fine-tune pitch (±12 semitones) and effect amount,
-  watch a live level meter, click the microphone name to pick which mic to listen to, *Play Through* to hear yourself (wear headphones), *Record*
+  play sounds, music and videos from a folder into the voice, watch a live level meter, click the microphone name to pick which mic to listen to, *Play Through* to hear yourself (wear headphones), *Record*
   the changed voice to an .m4a, and *Stay On* to keep the playthrough running after the
   panel closes. **Use as Mic** turns the changed voice into a microphone for calls:
   NotchOrbit plays it into a virtual loopback device, publishes that to macOS as a device
-  called **NotchOrbit Microphone** and makes it the system microphone, so FaceTime uses it
-  automatically; Teams, WhatsApp, Zoom, Slack, Discord… pick "NotchOrbit Microphone" (or
+  called **Notch Orbit Mic** and makes it the system microphone, so FaceTime uses it
+  automatically; Teams, Zoom, Slack, Discord… pick "Notch Orbit Mic" (or
   "Same as system") in their microphone setting. Your real microphone is put back when
   you switch it off or quit. The loopback driver is [BlackHole](https://existential.audio/blackhole/) (free, open
   source); if it isn't installed, Settings offers a one-click download that verifies the
@@ -44,7 +44,18 @@ Settings…, one sidebar page per feature.
   speakers isn't sent back to them with the effect on it. The output device (and, with
   echo cancellation off, the microphone) is also selectable in Settings. A **screenshot button**, a **record / stop button** with
   an elapsed-time counter (captures go to Downloads or any folder chosen in Settings;
-  NotchOrbit's overlay is excluded from them) and a **gear button** that opens Settings.
+  NotchOrbit's overlay is excluded from them) and a **maximize button** that stretches the
+  panel and shows every settings page inside it; a maximized panel stays open when you click
+  elsewhere. Settings › Widgets chooses which of these the panel holds and, by dragging, their
+  order in the tab row. It has more to add: a **Clock & Calendar** tab, a **Timer** (countdown that keeps running with the
+  panel closed and chimes when it ends), **Notes** (a scratchpad saved as you type),
+  **Clipboard History** (the last 20 copied texts, in memory only, skipping copies marked
+  secret), a **Radar** (a sweeping dial of the Bluetooth devices, Wi-Fi networks and
+  network devices around, placed by signal strength; filter by type, click a device
+  for its details; scans only while its tab is open)
+  a **Colour Picker** (eyedropper with hex / RGB / HSL and recent swatches) and a **Keep
+  Awake** button that stops the display sleeping. The Stats tab also has a **NET** chip:
+  live download and upload speed with a one-minute graph.
   Each stat remembers its own threshold; the emoji
   shown above and below the threshold are fully customisable (quick picks or the system
   emoji picker), as is the refresh interval.
@@ -74,6 +85,13 @@ Settings…, one sidebar page per feature.
   or clips and the two consent attestations, and a ⋯ menu holds the virtual-camera
   options. The status at the end of the row shows frame rate and whether a face is being
   transformed. The shutter saves the output frame, badge included.
+  **3D background** (off by default) replaces your room with a set drawn by NotchOrbit,
+  Studio, Skyline or Orbit, that shifts a little as you move; it shows in the output
+  feed, in photos and on calls, and can be switched during a session.
+  **Add 3D Model…** brings in your own `.usdz` model as a set, fitted to the picture,
+  with Zoom, Turn and Height sliders and its animation played in a loop.
+  With **Swap my face** off the session only replaces the room: your own face in front
+  of the set, with no face to choose, no confirmation and no badge.
   **Send to virtual camera** has the server
   feed its output into OBS Virtual Camera for FaceTime, Teams, Zoom or Meet, and **Keep
   running** leaves that session on after the panel closes (stop it from the Stop button

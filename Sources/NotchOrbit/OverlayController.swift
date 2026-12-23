@@ -3,6 +3,9 @@ import Combine
 
 /// Owns one overlay window per display and keeps them in sync with settings + display changes.
 final class OverlayController {
+    /// The app's one controller, for the settings shown inside the panel.
+    private(set) static weak var current: OverlayController?
+
     private struct Slot {
         let window = OverlayWindow()
         let view = OverlayView()
@@ -18,7 +21,9 @@ final class OverlayController {
     private var debugTabOpened = false
 
     init() {
+        Self.current = self
         let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(windowBecameKey(_:)), name: NSWindow.didBecomeKeyNotification, object: nil)
         nc.addObserver(self, selector: #selector(relayout), name: SettingsStore.didChange, object: nil)
         nc.addObserver(self, selector: #selector(relayout), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         // New readings only repaint the stats circles / panel; no need for a full relayout.
@@ -59,6 +64,16 @@ final class OverlayController {
         if let moveMonitor { NSEvent.removeMonitor(moveMonitor) }
     }
 
+    /// The overlay floats above the menu bar, so a folder chooser, alert or colour panel
+    /// opened from the settings inside a maximized panel would open underneath it. Lift
+    /// such a window above the overlay while a panel is maximized.
+    @objc private func windowBecameKey(_ note: Notification) {
+        guard let window = note.object as? NSWindow, !(window is OverlayWindow),
+              let overlayLevel = slots.first(where: { $0.view.isExpanded && $0.view.isMaximized })?.window.level,
+              window.level.rawValue <= overlayLevel.rawValue else { return }
+        window.level = NSWindow.Level(rawValue: overlayLevel.rawValue + 1)
+    }
+
     private func updateMouseTransparency(at point: CGPoint) {
         for slot in slots where slot.window.isVisible {
             slot.view.updateMouseTransparency(at: point)
@@ -81,6 +96,8 @@ final class OverlayController {
         let monitor = SystemStatsMonitor.shared
         monitor.interval = settings.stats.refreshInterval
         monitor.wanted = settings.stats.enabled && settings.overlayVisible
+        // The clipboard is only watched while its widget is in the panel.
+        ClipboardMonitor.shared.wanted = settings.stats.enabled && settings.overlayVisible && settings.stats.hasWidget(.clipboard)
 
         // Runs whenever weather mode is on (even with the overlay hidden) so the
         // settings preview stays live; it is one small request every few minutes.
@@ -106,7 +123,7 @@ final class OverlayController {
             // a backing surface for every window, so the size costs memory.)
             let top = CGRect(x: 0, y: screen.maxY - target.rect.maxY, width: target.rect.width, height: target.rect.height)
             let width = min(screen.width, OverlayView.requiredWidth(settings: settings, rect: top))
-            let height = min(screen.height, slot.view.isExpanded ? OverlayView.expandedHeight
+            let height = min(screen.height, slot.view.isExpanded ? slot.view.expandedWindowHeight
                                                                  : OverlayView.collapsedHeight(settings: settings, rect: top))
             let x = min(max(screen.minX, target.rect.midX - width / 2), screen.maxX - width).rounded()
             let frame = CGRect(x: x, y: screen.maxY - height, width: width, height: height)

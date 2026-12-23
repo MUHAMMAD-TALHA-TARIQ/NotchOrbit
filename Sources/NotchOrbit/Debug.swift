@@ -5,8 +5,12 @@ import Foundation
 /// of the call sites run on every mouse move.
 enum Debug {
     static let enabled = ProcessInfo.processInfo.environment["NOTCHORBIT_DEBUG"] != nil
-    /// `NOTCHORBIT_DEBUG_TAB=stats|weather|mic|camera` opens the panel on that tab after launch.
+    /// `NOTCHORBIT_DEBUG_TAB=stats|weather|mic|camera|clock|timer|notes|clipboard|radar|colors` opens the panel on that tab after launch.
     static let tab = ProcessInfo.processInfo.environment["NOTCHORBIT_DEBUG_TAB"]
+    /// `NOTCHORBIT_DEBUG_MAXIMIZE=1` (with `NOTCHORBIT_DEBUG_TAB`) also maximizes that panel;
+    /// `=cycle` then restores and maximizes it a few more times, logging how long each
+    /// blocks the main thread.
+    static let maximize = ProcessInfo.processInfo.environment["NOTCHORBIT_DEBUG_MAXIMIZE"] != nil
     /// `NOTCHORBIT_DEBUG_RIPPLE=1` switches Screen Ripple and all its triggers on for
     /// this run (stored settings are untouched) and logs how much of the screen each
     /// effect changed, so it can be checked without looking at the display.

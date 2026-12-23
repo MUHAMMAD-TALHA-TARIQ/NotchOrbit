@@ -1,5 +1,185 @@
 # Changelog
 
+## 3.1.0 — 2026-12-23
+
+A 3D background for Face Transform, from built-in sets or your own model and with or
+without the face swap; widgets you choose for the panel; every settings page inside the
+notch; and a long list of voice changer additions and fixes.
+
+- **Your own 3D model as the background.** *Add 3D Model…* (Settings › Camera & Face
+  Swap › 3D background) takes a `.usdz` file and lists it after the built-in sets, in
+  Settings and in the Camera tab's ⋯ menu. NotchOrbit fits the model to the picture, with
+  Zoom, Turn and Height sliders and a preview, and plays its animation in a loop. Up to
+  12 models of up to 100 MB each; a model that cannot be loaded never lets your room
+  show. Add models only from sources you trust: NotchOrbit reads the file itself.
+- **The 3D background without the face swap.** A new *Swap my face* switch (Settings ›
+  Camera & Face Swap, and *Face Swap* in the Camera tab's ⋯ menu) is independent of the
+  3D background. With the swap off and the background on, **Start Background** runs a
+  session that shows your own face in front of the set, on the output feed, in photos
+  and on the virtual camera, with no face to choose, no confirmation and no badge,
+  because no face is changed. The swap can be switched off during a face session without
+  a gap; switching it on always goes through the confirmation card. Needs the matching
+  deep-facial update.
+- **A 3D background for Face Transform.** Settings › Camera & Face Swap › *Replace my room
+  with a 3D set* (also in the Camera tab's ⋯ menu) cuts you out of the camera picture
+  and draws a set behind you during a session: a studio, a night skyline or a planet in
+  orbit, each built in code, moving slowly and shifting a little as you move. The output
+  feed, saved photos and the virtual camera show it, and it can be switched on, off or
+  to another set while a session runs. The face server is unchanged, so the AI
+  TRANSFORMED badge is drawn exactly as before. If the set can't be drawn the session
+  stops rather than show your room. It adds 22 to 28 ms a frame on an M1 Pro, depending
+  on the picture size (28 ms at 1280×720 in a session with the real camera, which still
+  reached the virtual camera at 30 frames a second), and nothing while it is off.
+- **The Mic tab's buttons work after maximizing or restoring.** When the panel changed
+  size, only the tab's header (the level meter) was redrawn; the effect chips and
+  buttons on screen were the old drawing stretched to the new size, while clicks were
+  tested against the new layout, so a click on a button missed it. Every custom-drawn
+  tab now redraws when its size changes.
+- **Maximize and restore answer at once.** The settings inside the maximized panel were
+  built in the click that maximized it and torn down in the click that restored it,
+  which froze the panel before the animation could start. They are now built and
+  removed after the animation. Measured on the Mic tab: maximize blocked the app for
+  about 60 ms (280 ms the first time) and now 12 ms (83 ms the first time); restore
+  about 34 ms and now 25 ms.
+- **Play Through during Use as Mic is no longer a tenth of a second late.** The copy
+  you hear came from the level meter's tap, which hands sound over 100 ms at a time.
+  It is now read straight from the microphone other apps read and played on the
+  system output in 512-frame (about 11 ms) steps, and follows the output when it
+  changes (headphones connected). The old path remains as a fallback.
+- **Hear yourself while Use as Mic is on.** The voice was only played into the
+  microphone other apps read, so nothing came out of your speakers or headphones. Play
+  Through now plays a copy on the system output in that case (about a tenth of a second
+  behind), at the Play Through volume. Switching Use as Mic on no longer switches Play
+  Through on by itself.
+- **A faster, more responsive notch.** The panel opens, closes and maximizes in 0.22 s
+  (was 0.32 s) and its content fades in sooner; tabs highlight under the pointer, flash
+  when clicked and fade into each other; Escape steps back one level (maximized →
+  normal → closed) when the panel has the keyboard. The maximized panel is wider
+  (960 pt, was 800), and the Mic tab's sound list shows four columns there.
+- **Change the sound of chosen apps.** Settings › Microphone has a scrollable checkbox
+  list of the running apps. The sound of each ticked app (a video in a browser, music)
+  goes through the voice effects together with your voice, and out wherever the voice
+  goes (Use as Mic, Play Through, a recording). It needs Screen Recording access.
+  Nothing is captured while no ticked app is running.
+- **Mute only mutes your voice.** Sounds from the sound list and the ticked apps' sound
+  keep playing while Mute is on.
+- **A disconnected headset no longer leaves the voice silent.** When the chosen
+  microphone was gone, the first device in the list was used; that could be an iPhone
+  Continuity microphone, which delivers nothing. The built-in microphone is now
+  preferred, then other real microphones, with an iPhone last.
+- **Use as Mic no longer goes silent when Play Through is off.** The chain played at
+  volume 0 unless Play Through was on, so switching it off while Use as Mic was on sent
+  silence to every call. Use as Mic now always sends the voice, at full level.
+- A "Notch Orbit Mic" aggregate left behind after its loopback driver was removed is now
+  cleaned up (it showed as a second, dead entry).
+- **Optional "Notch Orbit Mic" driver.** `Driver/build-driver.sh` builds a loopback
+  driver (BlackHole 0.7.1 at a pinned commit, GPL-3.0, with its build-time options and a
+  one-line patch) that shows other apps a single microphone called Notch Orbit Mic and
+  reports it as a USB device, because WhatsApp hides virtual ones.
+  `Driver/install-driver.sh` installs it (administrator password; Core Audio restarts).
+  When it is installed NotchOrbit plays the voice into its hidden feed device instead of
+  publishing an aggregate around BlackHole; without it nothing changes.
+- **Play sounds, music and videos through the mic.** Choose a folder under Settings ›
+  Microphone › Sounds folder and the Mic tab lists every audio and video file in it (and
+  in the folders inside it, up to 500) in a scrollable list above the effects: two
+  columns, four when maximized. Click one to play it into your voice, click it again to
+  stop. It goes wherever the voice goes: the call while Use as Mic is on, the speakers
+  with Play Through, and a recording. Voice effects are not applied to it, Mute does
+  not stop it, and Sound volume in Settings sets its level. Videos play their sound track.
+- The expanded window is taller (500 pt) so the Mic tab is no longer cut off at the
+  bottom; the test that guards this now checks every tab, not only the camera.
+- **Voice changer keeps a call alive.** While "Use as Mic" is on, a start that failed
+  (a Bluetooth headset still switching to call mode, a microphone that wasn't ready, the
+  audio devices changing too often) used to stay failed, and the call heard silence until
+  the feature was switched off and on. It is now tried again after 2, 4, 8, 15 and then
+  every 30 seconds, and straight away when the audio devices change. If echo cancellation
+  can't start, the voice carries on without it instead of stopping. A playback engine
+  that reports running but has stopped taking audio is rebuilt. With echo cancellation
+  on, macOS is asked for the least possible lowering of other sound (the call itself).
+- **Five more voice effects**: Telephone, Megaphone, Stadium, Ghost and Villain (fifteen
+  in all).
+- **Mute, Noise Gate and Boost** in the Mic tab and Settings › Microphone. Mute sends
+  silence to calls and playthrough without stopping the microphone, and is cleared at
+  launch. Noise Gate cuts background noise between words. Boost makes the voice 6 dB
+  louder with a limiter so it can't clip. With all three off they cost nothing: the
+  samples are passed on untouched.
+- **The Mic tab fits its panel.** In the small panel the effects sit five to a row with
+  two rows of buttons; maximized they spread to eight larger chips per row and a single
+  row of buttons. Chips take the height that is left, a button too narrow for its words
+  shows its symbol alone, and the level meter narrows with the tab.
+- The Use as Mic instructions no longer say WhatsApp can pick Notch Orbit Mic: its
+  microphone menu does not list the device. docs/VOICE_CHANGER.md records why and what
+  was measured.
+- The voice level is only measured while the Mic tab is showing it, not while the voice
+  only feeds a call.
+- **Settings inside the notch.** The panel's tab row now ends with a maximize button
+  (it replaces the gear). Clicking it stretches the panel to 960 pt wide and shows every
+  settings page below the open tab, so nothing needs the separate window (still in the
+  menu-bar menu). While maximized the panel stays open when you click elsewhere; click
+  the button again to shrink it or the gauge to close it.
+- **Widgets.** A new Settings › Widgets page lists what the expanded notch holds. Remove
+  any of System Stats, Weather, Microphone, Camera, Screenshot and Screen Recording with
+  −, and add them back with +. The panel always keeps one tab. Drag a widget in that
+  list to change its place in the tab row; buttons can sit between tabs, new widgets go
+  to the end, and the panel opens on the first tab in the list.
+- **Network speed in the Stats tab.** A NET chip next to the other readings shows the
+  download speed; click it for download and upload speed now, a one-minute graph of both
+  and how much moved while the tab was open. Read from the system's interface counters,
+  only while the Stats tab is open.
+- **Clock & Calendar**, a new widget to add: the time, the date and this month's calendar.
+- **Four more widgets to add** under Settings › Widgets:
+  - **Timer**: a countdown with preset lengths (1–60 min, or −/+ a minute up to three
+    hours), pause and reset. It keeps running with the panel closed, shows the time left
+    on its tab, and chimes three times when it ends.
+  - **Notes**: a scratchpad that saves itself as you type, to
+    `~/Library/Application Support/NotchOrbit/notes.txt`. The panel takes the keyboard
+    while this tab is open, without bringing NotchOrbit in front of the app you are in.
+  - **Clipboard History**: the last 20 pieces of copied text; click one to copy it again.
+    The clipboard is only watched while this widget is in the panel, the history is kept
+    in memory only, and copies that a password manager marks as secret are skipped.
+  - **Keep Awake**: a button that stops the display sleeping while it is on.
+  - **Radar**: a dial with a sweeping beam showing what is around: Bluetooth devices,
+    Wi-Fi networks in range and the devices on your own network, with counts and the
+    nearest ones by name and signal strength. A blip's distance from the centre is its
+    signal strength; radios don't report direction, so each device just keeps a fixed
+    slot. The three counts are the filter: click one to hide or show that kind. Click a
+    device in the list or on the dial for its details (signal, rough Bluetooth distance,
+    maker, Wi-Fi channel and security, IP and hardware address, how long it has been
+    around). It scans only while its tab is open and asks for Bluetooth (and Local Network)
+    access the first time; it sends one byte to your router each time the tab opens, which
+    is what makes macOS offer the Local Network choice. A Mac has no cellular radio, so phones on cellular only show
+    up through their Bluetooth, hotspot or Wi-Fi presence.
+  - **Colour Picker**: the system eyedropper for any colour on screen. The hex is copied
+    as you pick; the tab shows hex, RGB and HSL (click one to copy it) and your last 14
+    swatches, which are kept between launches.
+  With many widgets the icon tabs narrow so the row still fits the normal panel; with
+  nearly all of them the Stats tab becomes an icon too.
+- **Face Transform**: the folder chooser in Settings › Camera & Face Swap now refuses a
+  folder that isn't the deep-facial project and says why, instead of saving it and failing
+  later when a session starts.
+- **Voice changer no longer blocks the app.** Building, starting and stopping the audio
+  engines and every CoreAudio device query now run on their own queue instead of the main
+  thread (a start measured 2.4 s with a Bluetooth microphone and echo cancellation). A
+  start that never completes is reported after 12 s, a running chain is checked every two
+  seconds and recovers from a stopped engine or a silent microphone, and restarts are
+  limited to five in twenty seconds so a flapping device can't loop. The Camera tab's
+  level meter starts off the main thread too.
+- **Lower standing voice delay.** When the microphone's clock runs ahead of the output's,
+  the backlog is trimmed at 4096 frames back to 1024 instead of filling the whole buffer
+  (about 170 ms at 48 kHz) and staying there.
+- **Face Transform sends frames faster and can't hang.** Camera frames are scaled and
+  compressed by VideoToolbox (3.2–3.9 ms a frame, was 7.8–11.3 ms). The 30-a-second limit
+  no longer drops frames that arrive a hair early. A server that stops answering is probed
+  with two frames per 1.5 s instead of being sent every frame, and the session ends with a
+  message when the server doesn't accept it within 10 s, or stops answering (or the
+  camera stops) for 8 s.
+- The microphone other apps see while "Use as Mic" is on is now called **Notch Orbit Mic**
+  (was "NotchOrbit Microphone"); a device left under the old name is replaced.
+- Unit tests (`swift test`) for the folder check, the widgets (timer, notes, clipboard,
+  keep awake, radar), the tab row, the maximized
+  panel's sizes, the face send gate, encoder and watchdog, and the voice ring buffer,
+  restart limit and health check.
+
 ## 3.0.0 — 2026-11-27
 
 Screen Ripple, a new feature with its own Settings page. It is off by default: until

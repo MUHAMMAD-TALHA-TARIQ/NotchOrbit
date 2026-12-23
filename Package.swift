@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "NotchOrbit",
             path: "Sources/NotchOrbit"
-        )
+        ),
+        .testTarget(
+            name: "NotchOrbitTests",
+            dependencies: ["NotchOrbit"],
+            path: "Tests/NotchOrbitTests"
+        ),
     ]
 )

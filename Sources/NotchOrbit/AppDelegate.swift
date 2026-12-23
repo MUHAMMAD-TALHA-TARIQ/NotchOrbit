@@ -16,7 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyFirstLaunchDefaultsIfNeeded()
         overlay = OverlayController()
         setupStatusItem()
-        NotificationCenter.default.addObserver(self, selector: #selector(openSettings),
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsRequested(_:)),
                                                name: StatsPanelView.openSettingsRequested, object: nil)
 
         if SettingsStore.shared.isFirstLaunch {
@@ -97,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         VirtualMicrophone.restoreForQuit()
         FaceTransform.current?.shutdown()   // ends the session and a server NotchOrbit launched
         ScreenRipple.shared.shutdown()
+        KeepAwake.shared.set(false)
         SettingsStore.shared.flush()
     }
 
@@ -146,6 +147,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 alert.runModal()
             }
         }
+    }
+
+    /// A request from inside the panel is answered there (the panel maximizes and shows
+    /// the settings in the notch); anything else gets the Settings window.
+    @objc private func settingsRequested(_ note: Notification) {
+        if let view = note.object as? NSView, view.window is OverlayWindow { return }
+        openSettings()
     }
 
     @objc func openSettings() {

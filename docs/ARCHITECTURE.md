@@ -42,15 +42,32 @@ Sources/NotchOrbit/
   OverlayView.swift            draws the shape and positions the circles; sizes the window to the overlay
   CircleDiscView.swift         plain tinted disc
   StatViews.swift              stats mode circles: ring gauge (left) and emoji badge (right)
-  StatsPanelView.swift         expanded panel: stats tab + graph, camera tab, screenshot / record, gear (tabs built on demand)
+  StatsPanelView.swift         expanded panel: the chosen widgets' tabs and buttons, maximize (settings in the notch); tabs built on demand
   PanelDrawing.swift           tinted SF Symbol cache and text helpers shared by the panel views
   ToastView.swift              fading confirmation message used by the panel and camera view
+  ClockPanelView.swift         Clock tab: time, date and month calendar
+  CountdownTimer.swift         Timer widget's countdown state and TimerCenter (keeps it running with the panel closed, chimes at the end)
+  TimerPanelView.swift         Timer tab: ring, preset lengths, start / pause / reset
+  NotesPanelView.swift         Notes tab: scratchpad saved to Application Support (NotesStore)
+  ClipboardHistory.swift       Clipboard tab: recent copied text, the pasteboard monitor (runs only while the widget is in the panel) and its list
+  RadarModel.swift             Radar widget: devices found, signal smoothing, where a blip goes on the dial, ARP table parsing
+  RadarScanner.swift           Radar widget's scanning (CoreBluetooth, IOBluetooth, CoreWLAN, arp), running only while the tab is open
+  RadarPanelView.swift         Radar tab: dial with sweep, counts that filter by type, nearest devices, and a device's details
+  ColorPicker.swift            Colour Picker widget: colour notations, swatch history, the eyedropper and its tab
+  NetworkSpeed.swift           network speed in the Stats tab (NET chip): interface counters, rates, the sampler (only while the tab is open) and its view
+  KeepAwake.swift              Keep Awake button: IOKit power assertion against display sleep
   CameraPreviewView.swift      AVCaptureSession webcam preview, photo / screenshot / record buttons
-  FaceTransform.swift          Face Transform engine: finds / launches the deep-facial server, identities, enrolment, live WebSocket session, camera frames out and transformed frames back
+  FaceTransform.swift          Face Transform engine: finds / launches the deep-facial server, identities, enrolment, live WebSocket session, camera frames out and transformed frames back; session watchdog (connect timeout, stalled server or camera)
+  FaceFrameEncoder.swift       camera frame → JPEG through VideoToolbox (ImageIO fallback); the gate that limits frames sent to the server
+  FaceBackdrop.swift           Face Transform's 3D background: person mask (Vision), set (SceneKit) and composite (Metal) on each frame before it is encoded; the parallax, the fail-closed rule and the session object that applies it
+  BackdropScenes.swift         the built-in 3D sets (Studio, Skyline, Orbit), built in code with no asset files, and the set made from an imported model (scaled, placed, lit, its animation looped, its sound removed)
+  CustomBackdrops.swift        an imported 3D model, the choice between a built-in set and a model, and the maths that fits a model to the picture
+  CustomBackdropLibrary.swift  what may be imported (.usdz, 100 MB, 2 million triangles, 12 models), where files are kept, removing and pruning them
+  CustomBackdropViews.swift    Settings rows for imported models: preview, Zoom / Turn / Height, Add and Remove
   FacePanelViews.swift         Camera tab face UI: output feed, consent card, control row (Transform, face picker, Enroll, more) and the Enroll Face window
   ScreenCaptureService.swift   screenshots and recordings via /usr/sbin/screencapture
   MicLevelView.swift           AVAudioEngine input tap drawn as a segmented level meter
-  VoiceChanger.swift           Mic tab engine: mic → sink/ring buffer → pitch, distortion, EQ, delay, reverb → output; recording; device aggregate; virtual microphone (loopback + default input)
+  VoiceChanger.swift           Mic tab engine: mic → sink/ring buffer → pitch, distortion, EQ, delay, reverb → output; recording; device aggregate; virtual microphone (loopback + default input); engines live on their own audio queue (never the main thread), with a start timeout, health check and restart limit
   BlackHoleInstaller.swift     downloads the BlackHole 2ch package, verifies its SHA-256 and opens Installer
   MicPanelView.swift           panel Mic tab: effect grid, pitch / effect / volume sliders, playthrough, record, stay-on
   SystemStats.swift            CPU / memory / GPU / disk / battery / app-count sampler
@@ -98,6 +115,16 @@ Face Transform adds nothing while it is off. With the feature on and idle, the e
 holds no camera or GPU resources; during a session it costs about 7 MB in NotchOrbit.
 The face server is a separate process and holds about 1 GB of models while it runs.
 
+The 3D background exists only while a session runs with it switched on: the stage, its
+SceneKit scene, Metal textures and Vision request are built when the session starts (or
+when it is switched on mid-session) and freed when the session closes or it is switched
+off. At most three output frames exist at once.
+
+An imported model is read from disk when a session starts with it chosen or switches to
+it, on the capture queue (about 0.4 s for an 86 MB file, during which no frame is sent),
+and stays in memory for as long as it is shown. Moving its sliders does not read the
+file again. The preview in Settings reads its own copy.
+
 ## Implementation notes
 
 - The hardware notch can't be hidden; the overlay paints black over the menu bar
@@ -126,7 +153,7 @@ The face server is a separate process and holds about 1 GB of models while it ru
 - "Use as Mic" needs a loopback driver because only an audio driver can present a new
   input device to other apps. NotchOrbit looks for BlackHole, Loopback, VB-Cable or
   Soundflower (a device with both an input and an output side), plays the processed voice
-  into it, publishes a public aggregate device named "NotchOrbit Microphone" (UID
+  into it, publishes a public aggregate device named "Notch Orbit Mic" (UID
   `com.talha.NotchOrbit.microphone`) that wraps it — so other apps' pickers show
   NotchOrbit's name instead of the driver's — and sets that as the system default input
   (FaceTime's microphone picker *is* the system default). Public aggregates survive the
@@ -145,6 +172,40 @@ The face server is a separate process and holds about 1 GB of models while it ru
   engine's session as the input feed (unmirrored, to line up with the output). A server NotchOrbit
   launched logs to `~/Library/Logs/NotchOrbit/face-server.log`. `Info.plist` allows
   cleartext to local addresses only (`NSAllowsLocalNetworking`).
+- The 3D background is drawn in NotchOrbit before the frame reaches the server, between
+  the frame gate and the JPEG encoder. Drawing it in the server would have needed a
+  segmentation model, a 3D renderer and model loading in Python, all competing with the
+  swap for one inference lock. Drawing it after the swap would have needed a camera
+  system extension, and cutting the person out of the server's frame again would have
+  erased the server-drawn badge. The renderer is SceneKit's `SCNRenderer`, not
+  RealityKit's `RealityRenderer`, because that one needs macOS 15 and only renders on
+  the main actor, where every frame would compete with the notch. The cut-out is
+  Vision's person segmentation at its balanced level: about 16 ms of the 22 to 28 ms a
+  frame costs on an M1 Pro; the fast level was quicker but left holes in people. The
+  camera frame is converted to BGRA at the size being sent by VideoToolbox, wrapped as
+  an sRGB texture with its IOSurface (no copy), and blended over the set in linear
+  light. The stage fails closed: with the background on, `FaceBackdropSession.outgoing`
+  returns the composited frame or nothing, never the camera frame, and
+  `BackdropFailureRule` ends the session after two seconds without one.
+- The stage commits the set's scene changes (`SCNTransaction.flush()`) before it draws
+  each frame. The capture queue has no run loop, so nothing else commits them, and without
+  it every frame shows the set as it was built. Decisions are recorded in [adr/](adr/README.md).
+- Measured on an M1 Pro (16 GB), macOS 27.2.1, on 2026-12-23, in a 40-minute
+  background-only session with the real camera at 1280×720, while other programs were
+  running: the virtual camera received 29.9 frames a second; the stage took 28 ms a
+  frame at the median and 39 ms at the 90th percentile, against a target of 35 ms;
+  NotchOrbit's footprint during the session was 257 MB (peak 289 MB). Not measured: the
+  frame rate of a face-swap session with the background on against off.
+- A face session has a mode (`FaceTransform.SessionMode`). `face` is the session there
+  always was. `background` runs with the face swap off and the 3D background on: the
+  `start` message says so and carries no identity and no consent, and the server builds
+  no pipeline, returns each frame as it was sent and draws no badge. It still goes
+  through the server because the server owns the only route to a call, OBS Virtual
+  Camera. Switching the swap off mid-session is one `mode` message, which makes the
+  server drop its pipeline; it is not a reconnect, because the virtual camera belongs to
+  one session at a time and a second session that asks before the first has let go runs
+  without it. Nothing turns the swap on inside a session: `start(performerConsent:)`,
+  called only from the confirmation card, is the one way into a face session.
 - Screen Ripple draws in one transparent, click-through window per display at screen-saver
   level, with a Metal view that is paused whenever nothing is playing. The shader takes
   one shockwave and up to 24 effect pieces; everything that bends the picture adds to a
@@ -180,11 +241,15 @@ The face server is a separate process and holds about 1 GB of models while it ru
 ## Debugging
 
 - `NOTCHORBIT_DEBUG=1` logs geometry, clicks and stats samples to stderr.
-- `NOTCHORBIT_DEBUG_TAB=stats|weather|mic|camera` opens the panel on that tab after launch.
+- `NOTCHORBIT_DEBUG_TAB=stats|weather|mic|camera|clock|timer|notes|clipboard|radar|colors` opens the panel on that tab after launch;
+  add `NOTCHORBIT_DEBUG_MAXIMIZE=1` to maximize it as well.
 - `NOTCHORBIT_DEBUG_RIPPLE=1` switches Screen Ripple and all its triggers on for that run
   without changing the stored settings, plays one ripple at launch and logs each beat and
   the share of screen pixels each effect changed.
 - Run the executable inside the bundle to see the log:
   `NOTCHORBIT_DEBUG=1 build/NotchOrbit.app/Contents/MacOS/NotchOrbit`
 - A face server launched by NotchOrbit logs to `~/Library/Logs/NotchOrbit/face-server.log`.
+- With `NOTCHORBIT_DEBUG=1` the 3D background logs one line per 60 frames with the
+  median, 90th-percentile and slowest composite time. Frames it could not draw are
+  logged with `NSLog` whatever the flag, at most once a second.
 - `footprint -p $(pgrep -x NotchOrbit)` and `heap -s $(pgrep -x NotchOrbit)` show where memory goes.

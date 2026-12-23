@@ -6,7 +6,7 @@ import CoreLocation
 // MARK: - Pages
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, notch, circles, island, stats, weather, mic, face, ripple
+    case general, notch, circles, island, widgets, stats, weather, mic, face, ripple
 
     var id: String { rawValue }
 
@@ -16,6 +16,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .notch:   return "Notch Shape"
         case .circles: return "Circles"
         case .island:  return "Dynamic Island"
+        case .widgets: return "Widgets"
         case .stats:   return "System Stats"
         case .weather: return "Weather"
         case .mic:     return "Microphone"
@@ -30,6 +31,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .notch:   return "Reshape the hardware notch with a coloured overlay."
         case .circles: return "The two discs that sit beside or inside the notch."
         case .island:  return "A virtual notch for displays that don't have one."
+        case .widgets: return "Choose what the expanded notch holds: add widgets or remove them."
         case .stats:   return "Live readings, thresholds and the emoji in the circles."
         case .weather: return "Current conditions and temperature in the right circle."
         case .mic:     return "Voice effects, playthrough and the changed voice as a microphone for calls."
@@ -44,6 +46,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .notch:   return "rectangle.topthird.inset.filled"
         case .circles: return "circle.lefthalf.filled"
         case .island:  return "capsule.fill"
+        case .widgets: return "square.grid.2x2.fill"
         case .stats:   return "gauge.medium"
         case .weather: return "cloud.sun.fill"
         case .mic:     return "mic.fill"
@@ -53,7 +56,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     }
 
     static let appearance: [SettingsPage] = [.notch, .circles, .island]
-    static let features: [SettingsPage] = [.stats, .weather, .mic, .face, .ripple]
+    static let features: [SettingsPage] = [.widgets, .stats, .weather, .mic, .face, .ripple]
 }
 
 // MARK: - Root
@@ -89,17 +92,7 @@ struct SettingsView: View {
             }
         } detail: {
             SettingsPageContainer(page: page) {
-                switch page {
-                case .general: GeneralPage(overlay: overlay)
-                case .notch:   NotchPage()
-                case .circles: CirclesPage()
-                case .island:  IslandPage()
-                case .stats:   StatsPage()
-                case .weather: WeatherPage()
-                case .mic:     MicPage()
-                case .face:    FacePage()
-                case .ripple:  RipplePage()
-                }
+                SettingsPageContent(page: page, overlay: overlay)
             }
         }
         .frame(minWidth: 720, minHeight: 520)
@@ -107,6 +100,228 @@ struct SettingsView: View {
 
     private func row(_ page: SettingsPage) -> some View {
         Label(page.title, systemImage: page.icon).tag(page)
+    }
+}
+
+/// The form of one settings page; shared by the Settings window and the notch panel.
+struct SettingsPageContent: View {
+    let page: SettingsPage
+    let overlay: OverlayController
+
+    var body: some View {
+        switch page {
+        case .general: GeneralPage(overlay: overlay)
+        case .notch:   NotchPage()
+        case .circles: CirclesPage()
+        case .island:  IslandPage()
+        case .widgets: WidgetsPage()
+        case .stats:   StatsPage()
+        case .weather: WeatherPage()
+        case .mic:     MicPage()
+        case .face:    FacePage()
+        case .ripple:  RipplePage()
+        }
+    }
+}
+
+// MARK: - Settings inside the notch
+
+/// All the settings, shown inside the notch panel while it is maximized: the pages
+/// down the left, the chosen page's form on the right. The same pages as the window.
+struct InlineSettingsView: View {
+    let overlay: OverlayController
+    @State private var page: SettingsPage = .widgets
+
+    private static let groups: [(title: String, pages: [SettingsPage])] = [
+        ("Features", SettingsPage.features), ("Appearance", SettingsPage.appearance), ("", [.general]),
+    ]
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Self.groups, id: \.title) { group in
+                        if !group.title.isEmpty {
+                            Text(group.title.uppercased())
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 8)
+                                .padding(.top, 8)
+                        } else {
+                            Divider().padding(.vertical, 4)
+                        }
+                        ForEach(group.pages) { pageButton($0) }
+                    }
+                }
+                .padding(6)
+            }
+            .frame(width: 196)
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(page.title).font(.headline)
+                    Text(page.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+                .padding(.bottom, 2)
+                SettingsPageContent(page: page, overlay: overlay)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.white.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func pageButton(_ item: SettingsPage) -> some View {
+        Button { page = item } label: {
+            Label(item.title, systemImage: item.icon)
+                .font(.system(size: 12, weight: item == page ? .semibold : .regular))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.white.opacity(item == page ? 0.16 : 0)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Hosting view for the settings in the panel. The overlay is a non-activating panel,
+/// so the first click on a control has to count.
+final class InlineSettingsHostingView: NSHostingView<AnyView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+enum InlineSettings {
+    /// The settings as a view for the maximized panel (dark, to sit on the notch).
+    static func makeView() -> NSView? {
+        guard let overlay = OverlayController.current else { return nil }
+        let root = InlineSettingsView(overlay: overlay).environmentObject(SettingsStore.shared)
+        let host = InlineSettingsHostingView(rootView: AnyView(root))
+        host.appearance = NSAppearance(named: .darkAqua)
+        host.sizingOptions = []
+        return host
+    }
+}
+
+// MARK: - Widgets
+
+/// What the expanded notch holds. Widgets are removed with − and added back (or added
+/// for the first time, like the clock) with +. Dragging a row in the first list moves
+/// the widget in the tab row.
+struct WidgetsPage: View {
+    @EnvironmentObject var store: SettingsStore
+    /// The row being dragged in "In the notch".
+    @State private var dragged: PanelWidget?
+
+    var body: some View {
+        let stats = store.settings.stats
+        Form {
+            if !stats.enabled {
+                Section {
+                    Toggle("System stats mode", isOn: $store.settings.stats.enabled)
+                } footer: {
+                    Text("The widgets live in the panel that opens when you click the gauge in the left circle, so stats mode has to be on.")
+                }
+            }
+            Section {
+                ForEach(stats.widgets) { widget in
+                    WidgetRow(widget: widget, symbol: "minus.circle.fill", tint: .red, help: "Remove \(widget.title)",
+                              note: note(for: widget), enabled: stats.canRemoveWidget(widget), draggable: true) {
+                        store.settings.stats.removeWidget(widget)
+                    }
+                    .contentShape(Rectangle())
+                    .onDrag {
+                        dragged = widget
+                        return NSItemProvider(object: widget.rawValue as NSString)
+                    }
+                    .onDrop(of: [.text], delegate: WidgetDropDelegate(target: widget, dragged: $dragged) { moving, target in
+                        withAnimation(.easeInOut(duration: 0.15)) { store.settings.stats.moveWidget(moving, onto: target) }
+                    })
+                }
+            } header: {
+                Text("In the notch")
+            } footer: {
+                Text("Drag a widget to change its place in the tab row. The panel opens on the first tab in the list.")
+            }
+            Section {
+                if stats.availableWidgets.isEmpty {
+                    Text("Every widget is in the notch.").foregroundStyle(.secondary)
+                }
+                ForEach(stats.availableWidgets) { widget in
+                    WidgetRow(widget: widget, symbol: "plus.circle.fill", tint: .green, help: "Add \(widget.title)",
+                              note: nil, enabled: true) {
+                        store.settings.stats.addWidget(widget)
+                    }
+                }
+            } header: {
+                Text("Add a widget")
+            } footer: {
+                Text("The panel always keeps at least one tab. The maximize button stays at the end of the row.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func note(for widget: PanelWidget) -> String? {
+        if widget == .weather, !store.settings.weather.enabled { return "Hidden until Weather is switched on." }
+        return nil
+    }
+}
+
+struct WidgetRow: View {
+    let widget: PanelWidget
+    let symbol: String
+    let tint: Color
+    let help: String
+    let note: String?
+    let enabled: Bool
+    var draggable = false
+    let action: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if draggable {
+                Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary).help("Drag to move")
+            }
+            Image(systemName: widget.icon).frame(width: 22).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(widget.title)
+                Text(note ?? widget.detail).font(.caption).foregroundStyle(note == nil ? Color.secondary : Color.orange)
+            }
+            Spacer()
+            Button(action: action) {
+                Image(systemName: symbol).font(.title3).foregroundStyle(enabled ? tint : Color.secondary.opacity(0.4))
+            }
+            .buttonStyle(.plain)
+            .disabled(!enabled)
+            .help(enabled ? help : "The panel needs at least one tab.")
+        }
+    }
+}
+
+/// Reorders the widgets while a row is dragged over the others, so the list shows the
+/// result before the drop.
+struct WidgetDropDelegate: DropDelegate {
+    let target: PanelWidget
+    @Binding var dragged: PanelWidget?
+    let move: (_ moving: PanelWidget, _ target: PanelWidget) -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard let dragged, dragged != target else { return }
+        move(dragged, target)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragged = nil
+        return true
     }
 }
 
@@ -169,9 +384,11 @@ struct NotchPage: View {
                 Picker("Preset", selection: presetBinding) {
                     ForEach(NotchPreset.allCases) { Text($0.title).tag($0) }
                 }
-                ColorPicker("Overlay colour", selection: colorBinding($store.settings.notchColor))
             } header: {
                 Text("Style")
+            }
+            Section {
+                ColorPicker("Overlay colour", selection: colorBinding($store.settings.notchColor))
             } footer: {
                 Text("The hardware notch itself can't be hidden. NotchOrbit paints over the menu bar around it, so the notch appears wider, taller, squarer or more pill-shaped.")
             }
@@ -375,7 +592,7 @@ struct MicSection: View {
     @ObservedObject private var installer = BlackHoleInstaller.shared
     @State private var inputs = AudioDevices.inputs()
     @State private var outputs = AudioDevices.outputs()
-    @State private var loopback = AudioDevices.loopbackDevice()
+    @State private var loopback = AudioDevices.virtualDevice()
     @State private var virtualMicError: String?
 
     var body: some View {
@@ -403,6 +620,9 @@ struct MicSection: View {
             LabeledSlider("Playback volume", value: m.volume, range: MicSettings.volumeRange, unit: "%", step: 5)
             Toggle("Keep running after the panel closes", isOn: m.stayOn)
             Toggle("Echo cancellation", isOn: m.echoCancellation)
+            Toggle("Noise gate (cut background noise between words)", isOn: m.noiseGate)
+            Toggle("Boost (6 dB louder, limited so it can't clip)", isOn: m.boost)
+            Toggle("Mute", isOn: m.muted)
             Picker("Microphone", selection: deviceBinding(m.inputDeviceUID, in: inputs.filter { !AudioDevices.isLoopback($0) })) {
                 deviceOptions(mic.inputDeviceUID, in: inputs.filter { !AudioDevices.isLoopback($0) })
             }
@@ -416,6 +636,21 @@ struct MicSection: View {
             Text("Mic tab · Playthrough & devices")
         } footer: {
             Text("Playthrough lets you hear the changed voice — wear headphones, or the speakers feed back into the mic. Echo cancellation runs the mic through Apple's voice processing, which removes what the speakers are playing (the other side of a call, or your own playthrough) from the mic signal. “System default” means your real microphone, never a loopback device. Recordings made with the Record button are saved as .m4a next to your photos.")
+        }
+        Section {
+            AppSoundList(selected: m.convertedApps)
+        } header: {
+            Text("Mic tab · Change the sound of apps")
+        } footer: {
+            Text("Tick an app and whatever it plays — a video in a browser, music, a game — goes through the voice effect along with your voice, and out wherever your voice goes. Only ticked apps are heard, so a call in another app is left alone. Mute silences your microphone, not these. Needs Screen Recording access.")
+        }
+        Section {
+            MediaFolderRow(path: m.mediaFolder)
+            LabeledSlider("Sound volume", value: m.mediaVolume, range: MicSettings.mediaVolumeRange, unit: "%", step: 5)
+        } header: {
+            Text("Mic tab · Sounds, music & videos")
+        } footer: {
+            Text("The Mic tab lists every audio and video file in this folder and the folders inside it (up to \(MediaLibrary.limit)). Click one to play it into your voice: it goes wherever your voice goes — the call while Use as Mic is on, your speakers with Play Through, and a recording. Voice effects are not applied to it. Videos play their sound track only.")
         }
         Section {
             LabeledContent("Virtual audio device") {
@@ -460,7 +695,7 @@ struct MicSection: View {
                 Text(virtualMicError).font(.caption).foregroundStyle(.red)
             }
             if mic.useAsMicrophone, loopback != nil {
-                let published = AudioDevices.virtualMicrophone()?.name ?? AudioDevices.virtualMicrophoneName
+                let published = VirtualMicrophone.device?.name ?? AudioDevices.virtualMicrophoneName
                 LabeledContent("Listening to") {
                     Text(changer.inputName ?? "your microphone").foregroundStyle(.secondary)
                 }
@@ -471,7 +706,8 @@ struct MicSection: View {
                     VStack(alignment: .trailing, spacing: 2) {
                         Text("FaceTime: nothing to do (uses the system microphone)")
                         Text("Teams: Settings › Devices › Microphone › \(published) or Same as system")
-                        Text("WhatsApp / Zoom / Slack / Discord: pick \(published) in their microphone picker")
+                        Text("Zoom / Slack / Discord: pick \(published) in their microphone picker")
+                        Text("WhatsApp does not list \(published); see the Voice changer guide")
                     }
                     .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
                 }
@@ -513,7 +749,7 @@ struct MicSection: View {
     private func refreshDevices() {
         inputs = AudioDevices.inputs()
         outputs = AudioDevices.outputs()
-        loopback = AudioDevices.loopbackDevice()
+        loopback = AudioDevices.virtualDevice()
     }
 
     /// "" stands for the system default; an unplugged device keeps its UID selectable.
@@ -1266,6 +1502,7 @@ struct FacePage: View {
                      : "Enrolling takes photos or clips plus two consent attestations (the face's owner and the performers), which the server records with it. Faces are stored encrypted by the server; delete them in its web app. The face can also be picked and enrolled from the Camera tab, and switched during a session.")
             }
             Section {
+                Toggle("Swap my face", isOn: f.swap)
                 Picker("Profile", selection: f.profile) {
                     ForEach(FaceProfile.allCases) { Text($0.title).tag($0) }
                 }
@@ -1277,6 +1514,23 @@ struct FacePage: View {
                 Text("Swap quality")
             } footer: {
                 Text("The profile sets the detector size and the width of the frames sent to the server. The swap itself costs about 75 ms a frame on an M1 Pro (around 11 fps); swapping every second frame re-warps the previous face in between for about twice the frame rate, with the expression one frame behind. Keeping your own mouth gives sharper lip-sync and a weaker likeness. Changes apply to a running session.")
+            }
+            Section {
+                Toggle("Replace my room with a 3D set", isOn: f.backdrop)
+                Picker("Set", selection: Binding(get: { s.backdropTag },
+                                                 set: { store.settings.stats.face.chooseBackdrop(tag: $0) })) {
+                    ForEach(BackdropScene.allCases) { Text($0.title).tag($0.rawValue) }
+                    if !s.customBackdrops.isEmpty {
+                        Divider()
+                        ForEach(s.customBackdrops) { Text($0.name).tag($0.id) }
+                    }
+                }
+                .disabled(!s.backdrop)
+                CustomBackdropRows(face: f)
+            } header: {
+                Text("3D background")
+            } footer: {
+                Text("During a session NotchOrbit cuts you out of the camera picture and draws the chosen set behind you before the frame goes to the face server, so the output feed, saved photos and the virtual camera all show it. The set moves a little as you move, at the session's frame rate. It adds 22 to 28 ms a frame on an M1 Pro, depending on the picture size. If the set can't be drawn the session stops rather than show your room. Changes apply to a running session; frames already on their way when you switch it on still show the room, so switch it on before you start if that matters. With “Swap my face” off, a session shows your own face in front of the set: it needs no chosen face and no confirmation, and its frames carry no AI TRANSFORMED badge, because no face is changed. Add 3D Model… takes a .usdz file of up to 100 MB and 2 million triangles, keeps its own copy and plays the model's animation in a loop, without its sound. NotchOrbit reads the file itself, so add models only from a source you trust.")
             }
             Section {
                 Toggle("Send the transformed feed to the virtual camera", isOn: f.virtualCamera)
@@ -1381,6 +1635,15 @@ struct FaceFolderRow: View {
         panel.allowsMultipleSelection = false
         if let path { panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true) }
         guard panel.runModal() == .OK, let chosen = panel.url else { return }
+        if let problem = FaceTransform.projectProblem(at: chosen) {
+            // Keep the previous folder: a wrong one only shows up later as a session that won't start.
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "That isn't the deep-facial folder"
+            alert.informativeText = problem.message
+            alert.runModal()
+            return
+        }
         path = chosen.path
     }
 }

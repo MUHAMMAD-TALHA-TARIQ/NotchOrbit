@@ -48,7 +48,8 @@ menu-bar menu.
 2. **System Stats** › *Show system stats in the circles* turns the left circle into a
    gauge. Click the gauge to expand the panel; click it again, or anywhere else, to close.
 3. The panel's tab row holds Stats, Weather (when weather is on), Mic and Camera, then
-   the screenshot, record and gear buttons.
+   the screenshot, record and maximize buttons. Maximize shows the settings inside the
+   panel; add or remove widgets under Widgets there.
 4. **Weather**, **Microphone**, **Camera & Face Swap** and **Screen Ripple** each have their
    own Settings page. Screen Ripple is off until you switch it on there.
 5. **General** holds the overlay switch, launch at login, the capture folder,

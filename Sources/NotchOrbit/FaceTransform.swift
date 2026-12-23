@@ -28,8 +28,24 @@ struct FaceIdentity: Identifiable, Equatable {
 /// handshake without it. The badge is drawn by the server on every transformed frame
 /// and there is no switch for it here.
 ///
+/// With the 3D background on, each camera frame passes through `FaceBackdropSession`
+/// between the frame gate and the encoder, so the server receives the person already
+/// in front of the set and needs no change. It fails closed: a frame it cannot draw is
+/// dropped, never replaced by the plain camera frame.
+///
+/// A session has a mode. A face session swaps the face and only ever starts from
+/// `start(performerConsent:)`. A background session only replaces the room: it needs
+/// no identity or consent, the server builds no face pipeline for it and draws no
+/// badge. A face session can drop its swap; nothing turns one on inside a session.
+///
 /// Published state is only touched on the main thread. The capture queue and the
 /// WebSocket callbacks share the small `Shared` block behind `lock`.
+///
+/// A session can't be left hanging: the handshake has `connectTimeout` to complete, and
+/// a live session is checked once a second for a server that has stopped answering or a
+/// camera that has stopped delivering (`stallTimeout`). Either ends the session with a
+/// message. It is not reconnected automatically, because a session needs the
+/// performer's consent and that is asked for each time.
 final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private static var instance: FaceTransform?
 
@@ -76,6 +92,8 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
 
     @Published private(set) var serverState: ServerState = .unknown
     @Published private(set) var sessionState: SessionState = .idle
+    /// What the running session does, or nil when there is none.
+    @Published private(set) var sessionMode: SessionMode?
     @Published private(set) var identities: [FaceIdentity] = []
     @Published private(set) var activeIdentityName: String?
     @Published private(set) var stats = LiveStats()
@@ -84,6 +102,9 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     @Published private(set) var providers: String?
     /// One-off messages from the server during a session (shown as a toast).
     let notices = PassthroughSubject<String, Never>()
+    /// The face swap was switched on during a background session, which has ended. A
+    /// face session needs the person on camera to agree, so the Camera tab asks.
+    let consentNeeded = PassthroughSubject<Void, Never>()
 
     /// False in test harnesses, which feed frames through `submit(_:)` instead of the camera.
     var usesCamera = true
@@ -124,6 +145,11 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private var serverError: String?
     private var frameHandler: ((CGImage) -> Void)?
     private var lastStatsPublish: CFTimeInterval = 0
+    private var watchdog: Timer?
+    /// How long the server has to accept the session after the socket opens.
+    static let connectTimeout: TimeInterval = 10
+    /// How long a live session may go without a reply (or without a camera frame).
+    static let stallTimeout: TimeInterval = 8
 
     // Capture. The session, its output and the video output only exist while a session
     // is live, so an idle engine holds no camera or GPU resources.
@@ -135,9 +161,10 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     /// State shared between the capture queue, the WebSocket callbacks and the main thread.
     private struct Shared {
         var task: URLSessionWebSocketTask?
-        var inFlight = 0
-        var lastSend: CFTimeInterval = 0
-        var lastReceive: CFTimeInterval = 0
+        var gate = FaceFrameGate()
+        /// Frames handed to the socket that it hasn't finished writing yet.
+        var unsent = 0
+        var lastCapture: CFTimeInterval = 0
         var sendWidth: Double = 640
         var hasViewer = false
         var lastJPEG: Data?
@@ -151,10 +178,15 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private var shared = Shared()
     private let lock = NSLock()
 
-    private static let maxInFlight = 2
-    private static let maxSendRate: Double = 30
+    private let encoder = FaceFrameEncoder()
+    /// The 3D background of the running session. Off, and holding nothing, unless a
+    /// session started or was switched with it on.
+    private let backdrop: FaceBackdropSession
+    /// The server said its mode in `started`, so it understands a change of mode.
+    private var serverKnowsModes = false
 
     private override init() {
+        backdrop = FaceBackdropSession(queue: captureQueue)
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(settingsChanged),
                                                name: SettingsStore.didChange, object: nil)
@@ -264,6 +296,20 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.poll(launchIfNeeded: launchIfNeeded) }
     }
 
+    /// Why the server can't be started from `folder`, or nil when it holds the deep-facial
+    /// project (`server/__main__.py` and a Python environment in `.venv`). The folder
+    /// chooser in Settings uses this too, so a wrong folder is refused when it is picked
+    /// instead of surfacing later as a session that never starts.
+    static func projectProblem(at folder: URL, fileManager: FileManager = .default) -> Failure? {
+        guard fileManager.fileExists(atPath: folder.appendingPathComponent("server/__main__.py").path) else {
+            return Failure(message: "“\(folder.lastPathComponent)” doesn't look like the deep-facial project (no server folder).")
+        }
+        guard fileManager.isExecutableFile(atPath: folder.appendingPathComponent(".venv/bin/python").path) else {
+            return Failure(message: "No Python environment in “\(folder.lastPathComponent)”. Run “make setup” and “make models” there first.")
+        }
+        return nil
+    }
+
     /// `python -m server` in the project folder, bound to the loopback interface.
     private func launch() throws {
         guard let path = settings.projectPath, !path.isEmpty else {
@@ -272,12 +318,7 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         let root = URL(fileURLWithPath: path, isDirectory: true)
         let python = root.appendingPathComponent(".venv/bin/python")
         let fm = FileManager.default
-        guard fm.fileExists(atPath: root.appendingPathComponent("server/__main__.py").path) else {
-            throw Failure(message: "“\(root.lastPathComponent)” doesn't look like the deep-facial project (no server folder).")
-        }
-        guard fm.isExecutableFile(atPath: python.path) else {
-            throw Failure(message: "No Python environment in “\(root.lastPathComponent)”. Run “make setup” and “make models” there first.")
-        }
+        if let problem = Self.projectProblem(at: root, fileManager: fm) { throw problem }
         try fm.createDirectory(at: Self.logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         fm.createFile(atPath: Self.logURL.path, contents: nil)
         let log = try FileHandle(forWritingTo: Self.logURL)
@@ -492,11 +533,24 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     func start(performerConsent: Bool) {
         guard performerConsent, !sessionState.isActive else { return }
         let face = settings
-        guard face.enabled else { return }
+        guard face.enabled, face.swap else { return }
         guard let identity = face.identityID else {
             sessionState = .failed("Choose who to appear as first.")
             return
         }
+        begin(.face, identity: identity, consent: performerConsent)
+    }
+
+    /// Starts a session that only replaces the room. It changes nobody's face, so it
+    /// needs no identity and no consent, and it never sends the consent flag.
+    func startBackground() {
+        guard !sessionState.isActive else { return }
+        let face = settings
+        guard face.enabled, Self.mode(for: face) == .background else { return }
+        begin(.background, identity: nil, consent: false)
+    }
+
+    private func begin(_ mode: SessionMode, identity: String?, consent: Bool) {
         guard !usesCamera || AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
             sessionState = .failed("Camera access is off.")
             return
@@ -506,14 +560,17 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         generation += 1
         let current = generation
         serverError = nil
+        serverKnowsModes = false
+        sessionMode = mode
         sessionState = .connecting
-        ensureServer(launchIfNeeded: face.autoStartServer) { [weak self] result in
+        ensureServer(launchIfNeeded: settings.autoStartServer) { [weak self] result in
             guard let self, self.generation == current, self.sessionState == .connecting else { return }
             switch result {
             case .failure(let failure):
+                self.sessionMode = nil
                 self.sessionState = .failed(failure.message)
             case .success:
-                self.connect(identity: identity, consent: performerConsent)
+                self.connect(mode, identity: identity, consent: consent)
                 self.loadIdentities {}
             }
         }
@@ -527,16 +584,22 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     }
 
     private func closeSession() {
+        watchdog?.invalidate()
+        watchdog = nil
         stopCapture()
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
         lock.lock()
         shared.task = nil
-        shared.inFlight = 0
+        shared.unsent = 0
         shared.lastJPEG = nil
         shared.lastTransformed = false
         shared.pendingImage = nil
         lock.unlock()
+        // After the socket: while it could still send, the stage must still be on, or a
+        // frame caught in between would go out without the set.
+        backdrop.stop()
+        sessionMode = nil
         activeIdentityName = nil
         if stats != LiveStats() { stats = LiveStats() }
         var camera = virtualCamera
@@ -558,7 +621,7 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleStopDelay, execute: work)
     }
 
-    private func connect(identity: String, consent: Bool) {
+    private func connect(_ mode: SessionMode, identity: String?, consent: Bool) {
         guard let url = URL(string: "ws://127.0.0.1:\(settings.port)/ws/live") else { return }
         let face = settings
         let task = urlSession.webSocketTask(with: url)
@@ -567,19 +630,50 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
         applied = face
         lock.lock()
         shared.task = nil            // frames only flow once the server says "started"
-        shared.inFlight = 0
+        shared.unsent = 0
         shared.sendWidth = face.profile.sendWidth
         lock.unlock()
+        startWatchdog(for: task)
         task.resume()
-        send([
-            "type": "start",
-            "identity_id": identity,
-            "performer_consent": consent,
-            "options": Self.options(face),
-            "vcam": Self.cameraRequest(face),
-            "client": "NotchOrbit/\(AppInfo.version)",
-        ], on: task)
+        send(Self.startMessage(mode: mode, identity: identity, consent: consent, face: face), on: task)
         receive(on: task)
+    }
+
+    /// Ends a session that has stopped making progress. Checked once a second: the
+    /// server must accept the session within `connectTimeout`; once live, it must keep
+    /// answering and the camera must keep delivering within `stallTimeout`.
+    private func startWatchdog(for task: URLSessionWebSocketTask) {
+        watchdog?.invalidate()
+        let opened = CACurrentMediaTime()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self, task === self.socket else { return }
+            let now = CACurrentMediaTime()
+            self.lock.lock()
+            let silence = self.shared.gate.silence(now: now)
+            let sinceCapture = now - self.shared.lastCapture
+            self.lock.unlock()
+            if let reason = Self.stallReason(state: self.sessionState, sinceOpened: now - opened, serverSilence: silence,
+                                             cameraSilence: self.usesCamera ? sinceCapture : 0) {
+                debugLog("[face] session ended by the watchdog:", reason)
+                self.endSession(reason)
+            }
+        }
+        watchdog?.tolerance = 0.2
+    }
+
+    /// Why a session in `state` has to be ended, or nil while it is making progress.
+    static func stallReason(state: SessionState, sinceOpened: TimeInterval, serverSilence: TimeInterval,
+                            cameraSilence: TimeInterval) -> String? {
+        switch state {
+        case .connecting:
+            return sinceOpened > connectTimeout ? "The face server didn't answer. Check it in Settings › Camera & Face Swap and try again." : nil
+        case .live:
+            if cameraSilence > stallTimeout { return "The camera stopped delivering frames, so the session was ended." }
+            if serverSilence > stallTimeout { return "The face server stopped responding, so the session was ended. Start it again when you're ready." }
+            return nil
+        case .idle, .failed:
+            return nil
+        }
     }
 
     private static func options(_ face: FaceSettings) -> [String: Any] {
@@ -589,6 +683,243 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
 
     private static func cameraRequest(_ face: FaceSettings) -> [String: Any] {
         ["enabled": face.virtualCamera, "fallback": face.cameraFallback.rawValue]
+    }
+
+    // MARK: Session mode
+
+    /// What a session does.
+    enum SessionMode: String, Equatable {
+        /// The face is swapped, with or without the 3D background. Needs an identity and
+        /// the performer's consent; the server labels every transformed frame.
+        case face
+        /// Only the room is replaced. No identity, no consent and no badge: the server
+        /// builds no face pipeline for it.
+        case background
+    }
+
+    /// The mode a session started with these settings has, or nil when the face swap
+    /// and the 3D background are both off and there is nothing to run.
+    static func mode(for face: FaceSettings) -> SessionMode? {
+        if face.swap { return .face }
+        return face.backdrop ? .background : nil
+    }
+
+    /// What a change of settings means for a running session's mode.
+    enum ModeChange: Equatable {
+        /// The mode still fits.
+        case none
+        /// A face session carries on without the swap.
+        case dropSwap
+        /// A background session ends; a face session needs consent first.
+        case askConsent
+        /// Nothing is left to run.
+        case stop
+    }
+
+    static func modeChange(in mode: SessionMode, to new: FaceSettings) -> ModeChange {
+        switch (mode, Self.mode(for: new)) {
+        case (.face, .face?), (.background, .background?): return .none
+        case (.face, .background?): return .dropSwap
+        case (.background, .face?): return .askConsent
+        case (_, nil): return .stop
+        }
+    }
+
+    /// The handshake for a session. Only a face session names an identity and carries
+    /// the performer's consent.
+    static func startMessage(mode: SessionMode, identity: String?, consent: Bool, face: FaceSettings) -> [String: Any] {
+        var message: [String: Any] = [
+            "type": "start",
+            "mode": mode.rawValue,
+            "options": options(face),
+            "vcam": cameraRequest(face),
+            "client": "NotchOrbit/\(AppInfo.version)",
+        ]
+        if mode == .face {
+            message["identity_id"] = identity ?? ""
+            message["performer_consent"] = consent
+        }
+        return message
+    }
+
+    static let backgroundUnsupported = "This face server doesn't support background-only sessions. Update deep-facial."
+
+    /// Why a session whose socket closed has ended.
+    static func closeReason(serverError: String?, wasLive: Bool, mode: SessionMode?) -> String {
+        // A server from before background sessions ignores the mode and asks for the
+        // consent a face session needs.
+        if mode == .background, !wasLive, serverError?.contains("performer consent") == true {
+            return backgroundUnsupported
+        }
+        if let serverError { return "Face server: \(serverError)" }
+        return wasLive ? "The face server closed the connection." : "Couldn't connect to the face server."
+    }
+
+    /// Ends the session where a change of mode cannot be made inside it. True when it did.
+    private func endedSession(for change: ModeChange) -> Bool {
+        // A session still connecting has not agreed a mode with the server: any change
+        // ends it, and the person starts the one they now want.
+        let inPlace = change == .none || (change == .dropSwap && sessionState == .live)
+        guard !inPlace else { return false }
+        stop()
+        if change == .askConsent { consentNeeded.send() }
+        return true
+    }
+
+    /// The face swap was switched off during a face session. The server drops its
+    /// pipeline and the session carries on, passing frames through with no badge.
+    private func dropSwap() {
+        guard serverKnowsModes else {
+            NSLog("NotchOrbit: face session ended: the server cannot change to a background session")
+            endSession(Self.backgroundUnsupported)
+            return
+        }
+        send(["type": "mode", "mode": SessionMode.background.rawValue])
+        sessionMode = .background
+    }
+
+    /// Tells the server what changed in a live session's identity, options and camera.
+    private func tellServer(of face: FaceSettings) {
+        if sessionMode == .face, face.identityID != applied.identityID, let identity = face.identityID {
+            send(["type": "identity", "identity_id": identity])
+        }
+        if Self.options(face) as NSDictionary != Self.options(applied) as NSDictionary {
+            send(["type": "options", "options": Self.options(face)])
+            lock.lock()
+            shared.sendWidth = face.profile.sendWidth
+            lock.unlock()
+        }
+        if face.virtualCamera != applied.virtualCamera || face.cameraFallback != applied.cameraFallback {
+            var request = Self.cameraRequest(face)
+            request["type"] = "vcam"
+            send(request)
+        }
+    }
+
+    // MARK: 3D background
+
+    /// What a change of settings means for the 3D background of a live session.
+    enum BackdropChange: Equatable {
+        case none, start(BackdropChoice), stop, show(BackdropChoice)
+    }
+
+    /// A `show` covers another set, another model, a slider of the model on show, and
+    /// the model on show being removed: each changes `backdropChoice`.
+    static func backdropChange(from old: FaceSettings, to new: FaceSettings) -> BackdropChange {
+        switch (old.backdrop, new.backdrop) {
+        case (false, true):  return .start(new.backdropChoice)
+        case (true, false):  return .stop
+        case (true, true):   return old.backdropChoice == new.backdropChoice ? .none : .show(new.backdropChoice)
+        case (false, false): return .none
+        }
+    }
+
+    static func backdropNotShown(_ title: String) -> String {
+        "The “\(title)” model could not be loaded, so the background was left as it was."
+    }
+
+    static let backdropStartFailure = "The 3D background could not start. Turn it off to continue."
+    static let backdropStopped = "The 3D background stopped working, so the session was ended."
+
+    /// Ends the session with a message for the Camera tab.
+    private func endSession(_ reason: String) {
+        closeSession()
+        sessionState = .failed(reason)
+        scheduleIdleStop()
+    }
+
+    /// Switches the 3D background on for the session on `task`. `ready` runs once its
+    /// stage is built; a stage that cannot be built ends the session.
+    private func startBackdrop(_ choice: BackdropChoice, for task: URLSessionWebSocketTask, then ready: (() -> Void)? = nil) {
+        backdrop.start(choice) { [weak self] built in
+            guard let self, task === self.socket else { return }
+            guard built else {
+                NSLog("NotchOrbit: face session ended: the 3D background could not be built")
+                self.endSession(Self.backdropStartFailure)
+                return
+            }
+            ready?()
+        }
+    }
+
+    /// A live session's settings changed in a way that concerns the 3D background.
+    private func applyBackdrop(_ change: BackdropChange) {
+        switch change {
+        case .none:
+            break
+        case .start(let choice):
+            if let socket { startBackdrop(choice, for: socket) }
+        case .stop:
+            backdrop.stop()
+        case .show(let choice):
+            backdrop.show(choice) { [weak self] in self?.backdropKept(insteadOf: choice) }
+        }
+    }
+
+    /// A live session could not switch to an imported model. Its stage kept the set it
+    /// was drawing, so the room is still hidden; the person is told why nothing changed.
+    private func backdropKept(insteadOf choice: BackdropChoice) {
+        NSLog("NotchOrbit: face session kept its 3D background: the chosen 3D model could not be loaded")
+        notices.send(Self.backdropNotShown(choice.title))
+    }
+
+    /// The 3D background has not drawn a frame for `BackdropFailureRule.limit` seconds.
+    /// Called from the capture queue, possibly once per frame until the session closes.
+    private func backdropFailed(on task: URLSessionWebSocketTask) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, task === self.socket, self.sessionState.isActive else { return }
+            NSLog("NotchOrbit: face session ended: no 3D background frame for \(BackdropFailureRule.limit) s")
+            self.endSession(Self.backdropStopped)
+        }
+    }
+
+    /// The server accepted the session, so frames may flow. With the 3D background on,
+    /// the camera starts only once the set is ready: the first frame sent already has it.
+    private func sessionStarted(_ message: [String: Any], on task: URLSessionWebSocketTask) {
+        activeIdentityName = (message["identity"] as? [String: Any])?["name"] as? String
+        serverKnowsModes = message["mode"] != nil
+        let face = settings
+        // The background is marked on before the socket is given to the capture queue.
+        // A frame still arriving from an earlier session's camera then finds it wanted,
+        // and is composited or dropped: it cannot go out as the camera took it.
+        if face.backdrop {
+            startBackdrop(face.backdropChoice, for: task) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.shared.lastCapture = CACurrentMediaTime()
+                self.lock.unlock()
+                self.startCapture()
+                self.sessionState = .live
+                // The switch or the set may have changed while the stage was being built,
+                // when a connecting session does not listen to settings yet.
+                let now = self.settings
+                self.applyBackdrop(Self.backdropChange(from: self.applied, to: now))
+                self.applied.backdrop = now.backdrop
+                self.applied.backdropScene = now.backdropScene
+                self.applied.backdropCustom = now.backdropCustom
+                self.applied.customBackdrops = now.customBackdrops
+            }
+        }
+        lock.lock()
+        shared.task = task
+        shared.gate.reset(now: CACurrentMediaTime())
+        shared.lastCapture = CACurrentMediaTime()
+        lock.unlock()
+        applied.backdrop = face.backdrop
+        applied.backdropScene = face.backdropScene
+        applied.backdropCustom = face.backdropCustom
+        applied.customBackdrops = face.customBackdrops
+        guard !face.backdrop else { return }
+        startCapture()
+        sessionState = .live
+    }
+
+    /// A frame that was admitted will not be sent: give its slot back.
+    private func frameDropped() {
+        lock.lock()
+        shared.gate.dropped()
+        shared.unsent = max(0, shared.unsent - 1)
+        lock.unlock()
     }
 
     private func send(_ message: [String: Any], on task: URLSessionWebSocketTask? = nil) {
@@ -618,9 +949,9 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private func socketClosed(_ task: URLSessionWebSocketTask) {
         guard task === socket else { return }
         let wasLive = sessionState == .live
+        let mode = sessionMode
         closeSession()
-        sessionState = .failed(serverError.map { "Face server: \($0)" }
-                               ?? (wasLive ? "The face server closed the connection." : "Couldn't connect to the face server."))
+        sessionState = .failed(Self.closeReason(serverError: serverError, wasLive: wasLive, mode: mode))
         scheduleIdleStop()
     }
 
@@ -629,13 +960,7 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
               let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
         switch message["type"] as? String {
         case "started":
-            activeIdentityName = (message["identity"] as? [String: Any])?["name"] as? String
-            lock.lock()
-            shared.task = task
-            shared.lastReceive = CACurrentMediaTime()
-            lock.unlock()
-            startCapture()
-            sessionState = .live
+            sessionStarted(message, on: task)
         case "identity":
             activeIdentityName = (message["identity"] as? [String: Any])?["name"] as? String
         case "vcam":
@@ -648,7 +973,7 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
             if message["seq"] != nil {
                 // One frame couldn't be decoded; it will not get a reply.
                 lock.lock()
-                shared.inFlight = max(0, shared.inFlight - 1)
+                shared.gate.dropped()
                 lock.unlock()
             } else if sessionState == .live {
                 notices.send("Face server: \(error)")
@@ -675,8 +1000,7 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
 
             lock.lock()
             guard shared.task === task else { lock.unlock(); return }
-            shared.inFlight = max(0, shared.inFlight - 1)
-            shared.lastReceive = CACurrentMediaTime()
+            shared.gate.replied(now: CACurrentMediaTime())
             shared.lastJPEG = jpeg
             shared.lastTransformed = transformed
             let wantsImage = shared.hasViewer
@@ -757,21 +1081,14 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
             stop()
             return
         }
+        let change = sessionMode.map { Self.modeChange(in: $0, to: face) } ?? .none
+        if endedSession(for: change) { return }
         guard sessionState == .live else { return }
-        if face.identityID != applied.identityID, let identity = face.identityID {
-            send(["type": "identity", "identity_id": identity])
-        }
-        if Self.options(face) as NSDictionary != Self.options(applied) as NSDictionary {
-            send(["type": "options", "options": Self.options(face)])
-            lock.lock()
-            shared.sendWidth = face.profile.sendWidth
-            lock.unlock()
-        }
-        if face.virtualCamera != applied.virtualCamera || face.cameraFallback != applied.cameraFallback {
-            var request = Self.cameraRequest(face)
-            request["type"] = "vcam"
-            send(request)
-        }
+        tellServer(of: face)
+        // The stage first: when the swap goes and the set comes in one change, no frame
+        // may pass between them without the set.
+        applyBackdrop(Self.backdropChange(from: applied, to: face))
+        if change == .dropSwap { dropSwap() }
         applied = face
         // "Keep running" switched off while the panel is closed: nothing is watching any more.
         if frameHandler == nil, !face.runsInBackground { stop() }
@@ -823,8 +1140,10 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private func stopCapture() {
         let session = capture
         capture = nil
+        let encoder = self.encoder
         captureQueue.async {
             if let session, session.isRunning { session.stopRunning() }
+            encoder.invalidate()
         }
     }
 
@@ -844,38 +1163,41 @@ final class FaceTransform: NSObject, ObservableObject, AVCaptureVideoDataOutputS
     private func send(_ pixels: CVPixelBuffer) {
         let now = CACurrentMediaTime()
         lock.lock()
-        guard let task = shared.task else { lock.unlock(); return }
-        if shared.inFlight >= Self.maxInFlight {
-            // A reply that never comes (a frame the server dropped) must not stall the feed.
-            guard now - shared.lastReceive > 1.5 else { lock.unlock(); return }
-            shared.inFlight = 0
-        }
-        guard now - shared.lastSend >= 1 / Self.maxSendRate else { lock.unlock(); return }
+        shared.lastCapture = now
+        // Nothing goes out while the socket still has frames of ours to write: that is a
+        // connection slower than the camera, and queueing behind it only adds delay.
+        guard let task = shared.task, shared.unsent < 2, shared.gate.admit(now: now) else { lock.unlock(); return }
         let width = shared.sendWidth
-        shared.lastSend = now
-        shared.inFlight += 1
+        shared.unsent += 1
         lock.unlock()
 
-        guard let jpeg = encode(pixels, width: width) else {
-            lock.lock()
-            shared.inFlight = max(0, shared.inFlight - 1)
-            lock.unlock()
+        // Gate, then the 3D background, then the encoder. With the background on, the
+        // frame here is the composited one or there is none: a frame it could not draw
+        // is dropped, never replaced by the camera frame.
+        let frame: CVPixelBuffer
+        switch backdrop.outgoing(pixels, maxWidth: width, now: now) {
+        case .send(let ready):
+            frame = ready
+        case .drop:
+            frameDropped()
+            return
+        case .stop:
+            frameDropped()
+            backdropFailed(on: task)
             return
         }
-        task.send(.data(jpeg)) { _ in }
-    }
-
-    /// JPEG at most `width` pixels wide, through VideoToolbox and ImageIO. (Core Image
-    /// did the same job but left about 10 MB of GPU state behind after a session.)
-    private func encode(_ pixels: CVPixelBuffer, width: Double) -> Data? {
-        var converted: CGImage?
-        VTCreateCGImageFromCVPixelBuffer(pixels, options: nil, imageOut: &converted)
-        guard let image = converted else { return nil }
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return nil }
-        var options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.8]
-        if Double(image.width) > width { options[kCGImageDestinationImageMaxPixelSize] = Int(width) }
-        CGImageDestinationAddImage(destination, image, options as CFDictionary)
-        return CGImageDestinationFinalize(destination) ? data as Data : nil
+        guard let jpeg = encoder.encode(frame, maxWidth: width) else {
+            frameDropped()
+            return
+        }
+        task.send(.data(jpeg)) { [weak self] error in
+            guard let self else { return }
+            self.lock.lock()
+            if self.shared.task === task {
+                self.shared.unsent = max(0, self.shared.unsent - 1)
+                if error != nil { self.shared.gate.dropped() }
+            }
+            self.lock.unlock()
+        }
     }
 }
